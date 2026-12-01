@@ -38,6 +38,31 @@ from .runtime import LIBRARY_PATH, UserError, elapsed_ms, read_image_bgr, setup_
 LOG = setup_logging()
 
 
+def _adds_glyphs(old_boxes, new_boxes) -> bool:
+    """第二次去框只能补上缺的字。原来的字框都还在，总数不超过 8 个，才换用新结果。"""
+    if not old_boxes or not new_boxes or len(new_boxes) <= len(old_boxes) or len(new_boxes) > 8:
+        return False
+
+    def overlaps(old, new) -> bool:
+        ox, oy, ow, oh = old
+        nx, ny, nw, nh = new
+        overlap_x = min(ox + ow, nx + nw) - max(ox, nx)
+        overlap_y = min(oy + oh, ny + nh) - max(oy, ny)
+        return overlap_x >= 0.5 * min(ow, nw) and overlap_y >= 0.4 * min(oh, nh)
+
+    matched = set()
+    for old in old_boxes:
+        found = None
+        for index, new in enumerate(new_boxes):
+            if index not in matched and overlaps(old, new):
+                found = index
+                break
+        if found is None:
+            return False
+        matched.add(found)
+    return True
+
+
 def _progress(cb, stage: str, fraction: float, detail: str = "") -> None:
     if cb is None:
         return
@@ -178,15 +203,16 @@ class PlatePipeline:
         }
 
         t = time.perf_counter()
-        crop = self.backend.rectify(image_bgr, det)
+        rectified = self.backend.rectify(image_bgr, det)
         plate["timings"]["rectify_ms"] = elapsed_ms(t)
+        crop = rectified
         if crop is None or crop.size == 0 or min(crop.shape[:2]) < 12:
             plate["warnings"].append("车牌矫正失败")
             plate["status"] = "rectify_failed"
             plate["timings"]["total_ms"] = elapsed_ms(t0)
             plate["_accepted"] = False
             return plate
-        crop = strip_plate_frame(crop)
+        crop = strip_plate_frame(rectified)
         plate["crop"] = crop
 
         # ---- B：颜色
@@ -222,6 +248,19 @@ class PlatePipeline:
             plate["timings"]["total_ms"] = elapsed_ms(t0)
             plate["_accepted"] = False
             return plate
+        if seg["count"] not in (7, 8):
+            try:
+                alt_seg = segment_plate(
+                    strip_plate_frame(rectified, keep_interior=True),
+                    assume_bgr=True, prefer_dark_text=prefer_dark,
+                    debug=True, min_char_width_ratio=0.10)
+            except Exception:
+                LOG.debug("保留框内笔画后分割失败", exc_info=True)
+                alt_seg = None
+            if alt_seg is not None and _adds_glyphs(seg["boxes"], alt_seg["boxes"]):
+                crop = strip_plate_frame(rectified, keep_interior=True)
+                plate["crop"] = crop
+                seg = alt_seg
         plate["timings"]["segment_ms"] = elapsed_ms(t)
         plate["segmentation"] = {
             "count": seg["count"],
