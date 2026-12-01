@@ -249,6 +249,22 @@ def _merge_and_split(segs, bw, target_w):
     return out
 
 
+def _boxes_from_components(bw):
+    """字没有粘连、只是因为倾斜而在水平方向重叠时，连通域比垂直投影更准。"""
+    height, width = bw.shape
+    labels, count = connected_components(bw)
+    raw = []
+    for _, x, y, ww, hh, area in component_boxes(labels, count):
+        if hh < 0.28 * height or ww < 3 or ww > 0.5 * width or area < 0.0015 * height * width:
+            continue
+        raw.append((int(x), int(y), int(ww), int(hh)))
+    if len(raw) < 4:
+        return []
+    heights = sorted(box[3] for box in raw)
+    typical = heights[len(heights) // 2]
+    return [box for box in raw if box[3] >= 0.62 * typical]
+
+
 def _boxes_from_projection(bw, min_char_width_ratio):
     """对一张已经是单行的二值图做垂直投影，得到字符框。"""
     h = bw.shape[0]
@@ -425,7 +441,12 @@ def segment_plate(img, assume_bgr=False, prefer_dark_text=None, debug=False,
     bw = _clean(bw)
     bw = morph(bw, 3, "close")
 
-    boxes = _boxes_from_projection(bw, min_char_width_ratio)
+    projected = _boxes_from_projection(bw, min_char_width_ratio)
+    components = _boxes_from_components(bw)
+    # 投影把倾斜但没有粘连的字并成几大块时，连通域反而一格一字。
+    boxes = projected
+    if 5 <= len(components) <= 10 and len(components) >= len(projected) + 2:
+        boxes = components
     cut = _two_row_cut(bw)
     if cut is not None:
         top = _boxes_from_projection(bw[:cut], min_char_width_ratio)
