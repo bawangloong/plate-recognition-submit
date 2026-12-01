@@ -13,7 +13,10 @@ PROVINCE_FOLDERS = {
 DIGITS = "0123456789"
 LETTERS = "ABCDEFGHJKLMNPQRSTUVWXYZ"
 PROVINCES = "".join(PROVINCE_FOLDERS.values())
-ALL_LABELS = list(DIGITS + LETTERS + PROVINCES)
+# 65 类民用字之外，牌面上还会出现的字。使领警学港澳是专用号牌用字，
+# 北厂内和东西城南出现在摩托、厂内和城区牌上。
+EXTRA_PLATE_CHARS = "使领警学港澳北厂内东西城南"
+ALL_LABELS = list(DIGITS + LETTERS + PROVINCES + EXTRA_PLATE_CHARS)
 FOLDER_TO_LABEL = {char: char for char in DIGITS + LETTERS} | PROVINCE_FOLDERS
 LABEL_TO_FOLDER = {label: folder for folder, label in FOLDER_TO_LABEL.items()}
 

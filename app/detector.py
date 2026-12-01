@@ -418,7 +418,9 @@ class ABackend:
                 return image
         quad = detection.get("quad")
         if quad is None:
-            return None
+            x, y, width, height = (int(v) for v in detection["bbox"])
+            view = bgr[max(0, y):y + height, max(0, x):x + width]
+            return view if view.size else None
         return rectify_from_quad(bgr, quad)
 
 

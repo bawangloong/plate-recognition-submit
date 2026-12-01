@@ -132,26 +132,28 @@ class CharacterRecognizer:
         return base
 
     def _match_layout(self, characters, layout, top_k):
-        """7 位牌有两种合法结构：省份开头，或字母开头。取平均相似度更高的一种。"""
-        count = len(characters)
-        if layout != "standard" or count != 7:
-            allowed_at = None
-            if layout == "standard" and count == 8:
-                def allowed_at(position):
-                    if position == 0:
-                        return PROVINCES
-                    if position == 1:
-                        return LETTERS
-                    return DIGITS + LETTERS
-            return self._read(characters, allowed_at, top_k)
+        """同一串字试几种合法结构，取得分更高的一种。
 
-        civilian = self._read(characters, lambda position: (
-            PROVINCES if position == 0 else LETTERS if position == 1 else DIGITS + LETTERS
-        ), top_k)
-        letter_led = self._read(characters, lambda position: (
-            LETTERS if position < 2 else DIGITS + LETTERS
-        ), top_k)
-        return letter_led if self._mean_similarity(letter_led) > self._mean_similarity(civilian) else civilian
+        7 位可以是省份开头，也可以是字母开头。
+        8 位可以是新能源那种省份加字母，也可以是没有这个位置限制的牌。
+        """
+        count = len(characters)
+        if layout != "standard" or count not in (7, 8):
+            return self._read(characters, None, top_k)
+
+        candidates = [self._read(characters, None, top_k)]
+        if count == 7:
+            candidates.append(self._read(characters, lambda position: (
+                PROVINCES if position == 0 else LETTERS if position == 1 else DIGITS + LETTERS
+            ), top_k))
+            candidates.append(self._read(characters, lambda position: (
+                LETTERS if position < 2 else DIGITS + LETTERS
+            ), top_k))
+        else:
+            candidates.append(self._read(characters, lambda position: (
+                PROVINCES if position == 0 else LETTERS if position == 1 else DIGITS + LETTERS
+            ), top_k))
+        return max(candidates, key=self._mean_similarity)
 
     def _read(self, characters, allowed_at, top_k):
         results = []

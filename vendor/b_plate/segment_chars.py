@@ -288,6 +288,61 @@ def _two_row_cut(bw):
     return valley
 
 
+def _row_groups(boxes):
+    rows = []
+    for box in sorted(boxes, key=lambda item: item[1]):
+        y, h = box[1], box[3]
+        placed = False
+        for row in rows:
+            ry = sum(item[1] for item in row) / len(row)
+            rh = sum(item[3] for item in row) / len(row)
+            overlap = min(y + h, ry + rh) - max(y, ry)
+            if overlap > 0.5 * min(h, rh):
+                row.append(box)
+                placed = True
+                break
+        if not placed:
+            rows.append([box])
+    return rows
+
+
+def _drop_stubs(boxes):
+    """同一行里明显更矮的碎块是铆钉或裁切残边，不是字。"""
+    kept = []
+    for row in _row_groups(boxes):
+        if len(row) < 3:
+            kept.extend(row)
+            continue
+        heights = sorted(item[3] for item in row)
+        typical = heights[len(heights) // 2]
+        kept.extend(item for item in row if item[3] >= 0.62 * typical)
+    return kept
+
+
+def _merge_broken_glyphs(boxes):
+    """左右两半中间只隔几像素，而且拼起来不超过这一行里最宽的一块，才是一个被切开的字。"""
+    merged_rows = []
+    for row in _row_groups(boxes):
+        row = sorted(row, key=lambda item: item[0])
+        widest = max((item[2] for item in row), default=1)
+        merged = []
+        for box in row:
+            if merged:
+                px, py, pw, ph = merged[-1]
+                x, y, w, h = box
+                gap = x - (px + pw)
+                combined = pw + max(gap, 0) + w
+                if (0 <= gap <= 4 and combined <= widest
+                        and pw < 0.7 * combined and w < 0.7 * combined):
+                    ny = min(py, y)
+                    nh = max(py + ph, y + h) - ny
+                    merged[-1] = (px, ny, combined, nh)
+                    continue
+            merged.append(box)
+        merged_rows.extend(merged)
+    return merged_rows
+
+
 def _reading_order(boxes):
     """同一行按从左到右，上一行排在下一行前面。同行 y 差一两个像素不能打乱左右顺序。"""
     rows = []
@@ -378,6 +433,8 @@ def segment_plate(img, assume_bgr=False, prefer_dark_text=None, debug=False,
         if len(top) + len(bottom) > len(boxes):
             boxes = top + bottom
     boxes = _tighten_single_row(boxes)
+    boxes = _drop_stubs(boxes)
+    boxes = _merge_broken_glyphs(boxes)
     boxes = _reading_order(boxes)
 
     chars = []

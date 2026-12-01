@@ -96,8 +96,15 @@ class PlatePipeline:
         detect_ms = elapsed_ms(t_detect)
 
         if not detections:
-            _progress(progress, "检测完成", 0.9, "未检测到车牌")
-            return self._empty_result(source, w, h, t_all, detect_ms=detect_ms)
+            # 白牌贴在浅色背景上时，色块检测会落空。画面本身像一块近景牌就整图来认。
+            detections = [{
+                "bbox": (0, 0, w, h),
+                "quad": None,
+                "detect_score": 0.4,
+                "plate_score": 0.4,
+                "source": "full_frame",
+                "_full_frame": True,
+            }]
 
         total = len(detections)
         for i, det in enumerate(detections):
@@ -112,6 +119,10 @@ class PlatePipeline:
             if plate is None:
                 rejected += 1
                 continue
+            if det.get("_full_frame"):
+                count = plate.get("segmentation", {}).get("count", 0)
+                if plate.get("confidence", 0) < 0.55 or count < 5:
+                    plate["_accepted"] = False
             if not plate.pop("_accepted", True):
                 rejected += 1
                 warnings.append(f"第 {i + 1} 个候选区域识别置信度低，按误检丢弃")
