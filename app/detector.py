@@ -25,7 +25,7 @@ import numpy as np
 from .runtime import BUNDLE
 
 # 单行车牌宽高比约 3.14；倾斜、透视、边缘裁切会带来偏差，放宽容差
-MIN_ASPECT, MAX_ASPECT = 2.0, 6.4
+MIN_ASPECT, MAX_ASPECT = 1.6, 6.4
 MIN_AREA_RATIO, MAX_AREA_RATIO = 0.00035, 0.45
 MAX_PLATES = 4
 DETECT_MAX_SIDE = 1600
@@ -184,8 +184,11 @@ def _candidates(small: np.ndarray):
                     quad = _expand_quad(quad, 1.04)
                 box = cv2.boundingRect(quad.astype(np.int32))
                 fill = area / max(1.0, float(box[2] * box[3]))
-                # 宽高比越接近 3.14 越可信
-                aspect_prior = max(0.0, 1.0 - abs(aspect - 3.14) / 3.2)
+                # 单行约 3.14，双行约 2.0，两种都算正常牌型
+                aspect_prior = max(
+                    max(0.0, 1.0 - abs(aspect - 3.14) / 3.2),
+                    max(0.0, 1.0 - abs(aspect - 2.0) / 1.6),
+                )
                 yield {
                     "quad": quad,
                     "bbox": _bbox_of_quad(quad, small.shape),
@@ -366,6 +369,8 @@ class ABackend:
 
         self.dir = Path(module_dir)
         self.name = f"A 模块（{self.dir.name}）"
+        if str(self.dir) not in sys.path:
+            sys.path.insert(0, str(self.dir))
         for mod_name in ("detect_plate", "rectify_plate"):
             path = self.dir / f"{mod_name}.py"
             if not path.is_file():
@@ -384,8 +389,11 @@ class ABackend:
         out = self.detect_plate.detect_plates(bgr)
         results = []
         for item in out or []:
-            bbox = item.get("bbox")
-            quad = item.get("quad")
+            if isinstance(item, dict):
+                bbox, quad, score, region = item.get("bbox"), item.get("quad"), item.get("score", 0.5), None
+            else:
+                bbox, quad, score = getattr(item, "bbox", None), getattr(item, "quad", None), getattr(item, "score", 0.5)
+                region = item
             if bbox is None and quad is not None:
                 bbox = _bbox_of_quad(np.asarray(quad), bgr.shape)
             if bbox is None:
@@ -393,17 +401,25 @@ class ABackend:
             results.append({
                 "bbox": tuple(int(v) for v in bbox[:4]),
                 "quad": np.asarray(quad, dtype=np.float32) if quad is not None else None,
-                "detect_score": float(item.get("score", 0.5)),
-                "plate_score": float(item.get("score", 0.5)),
+                "detect_score": float(score),
+                "plate_score": float(score),
                 "source": "a_module",
+                "_region": region,
             })
         return results
 
     def rectify(self, bgr: np.ndarray, detection: dict) -> np.ndarray | None:
         func = getattr(self.rectify_plate, "rectify_plate", None)
-        if func is not None:
-            return func(bgr, detection)
-        return rectify_from_quad(bgr, detection["quad"])
+        region = detection.get("_region")
+        if func is not None and region is not None:
+            result = func(bgr, region)
+            image = getattr(result, "image", result)
+            if isinstance(image, np.ndarray):
+                return image
+        quad = detection.get("quad")
+        if quad is None:
+            return None
+        return rectify_from_quad(bgr, quad)
 
 
 def load_backend() -> object:

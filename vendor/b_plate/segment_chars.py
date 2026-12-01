@@ -163,19 +163,24 @@ def _normalize_size(img):
 
 
 def _clean(bw):
-    """去除接触边框的连通域、铆钉与小噪点"""
+    """去掉外框、铆钉和噪点。字本身可以贴着裁切边缘，不能因为贴边被整块删掉。"""
     h, w = bw.shape
     labels, n = connected_components(bw)
     keep = np.zeros_like(bw)
     for (cid, x, y, ww, hh, area) in component_boxes(labels, n):
-        # 贴边：整块被裁掉（边框）
-        if x <= 1 or y <= 1 or x + ww >= w - 1 or y + hh >= h - 1:
+        # 整圈外框：几乎铺满宽和高
+        if ww > 0.45 * w and hh > 0.60 * h:
+            continue
+        # 角上的框块同时贴着两条边。字最多贴着一条裁切边。
+        touches_x = x <= 1 or x + ww >= w - 1
+        touches_y = y <= 1 or y + hh >= h - 1
+        if touches_x and touches_y and ww < 0.25 * w:
             continue
         # 噪点
         if area < 0.0008 * h * w:
             continue
-        # 铆钉：矮且位于上下边缘
-        if hh < 0.25 * h and (y < 0.10 * h or y + hh > 0.90 * h):
+        # 铆钉和上下边线：又矮又贴着上下
+        if hh < 0.22 * h and (y < 0.12 * h or y + hh > 0.88 * h):
             continue
         keep |= (labels == cid)
     return keep
@@ -244,6 +249,90 @@ def _merge_and_split(segs, bw, target_w):
     return out
 
 
+def _boxes_from_projection(bw, min_char_width_ratio):
+    """对一张已经是单行的二值图做垂直投影，得到字符框。"""
+    h = bw.shape[0]
+    target_w = 0.55 * h
+    boxes = []
+    for x0, x1 in _merge_and_split(_project_segments(bw), bw, target_w):
+        sub = bw[:, x0:x1 + 1]
+        ys = np.where(sub)[0]
+        if len(ys) == 0:
+            continue
+        y0, y1 = int(ys.min()), int(ys.max())
+        hh, ww = y1 - y0 + 1, x1 - x0 + 1
+        if hh < 0.32 * h or ww < max(3.0, min_char_width_ratio * target_w):
+            continue
+        boxes.append((int(x0), y0, int(ww), hh))
+    return boxes
+
+
+def _two_row_cut(bw):
+    """双行牌上下两排字之间有一条空谷。单行牌不切。"""
+    h, w = bw.shape
+    if h < 24 or w / max(h, 1) >= 2.45:
+        return None
+    row = bw.mean(axis=1)
+    kernel = max(3, h // 20)
+    smooth = np.convolve(row, np.ones(kernel) / kernel, mode="same")
+    lo, hi = int(h * 0.34), int(h * 0.66)
+    if hi <= lo:
+        return None
+    valley = lo + int(np.argmin(smooth[lo:hi]))
+    top_peak = float(smooth[:valley].max()) if valley > 2 else 0.0
+    bot_peak = float(smooth[valley:].max()) if valley < h - 2 else 0.0
+    if min(top_peak, bot_peak) < 0.04:
+        return None
+    if smooth[valley] > 0.55 * min(top_peak, bot_peak):
+        return None
+    return valley
+
+
+def _reading_order(boxes):
+    """同一行按从左到右，上一行排在下一行前面。同行 y 差一两个像素不能打乱左右顺序。"""
+    rows = []
+    for box in sorted(boxes, key=lambda item: item[1]):
+        y, h = box[1], box[3]
+        placed = False
+        for row in rows:
+            ry = sum(item[1] for item in row) / len(row)
+            rh = sum(item[3] for item in row) / len(row)
+            overlap = min(y + h, ry + rh) - max(y, ry)
+            if overlap > 0.5 * min(h, rh):
+                row.append(box)
+                placed = True
+                break
+        if not placed:
+            rows.append([box])
+    ordered = []
+    for row in rows:
+        ordered.extend(sorted(row, key=lambda item: item[0]))
+    return ordered
+
+
+def _tighten_single_row(boxes):
+    """单行上个别框被铆钉拉高时，收回同一条字带。双行上下不重叠，不动。"""
+    if len(boxes) < 4:
+        return boxes
+    overlap = min(b[1] + b[3] for b in boxes) - max(b[1] for b in boxes)
+    if overlap <= 0.5 * max(b[3] for b in boxes):
+        return boxes
+    tops = sorted(b[1] for b in boxes)
+    bots = sorted(b[1] + b[3] for b in boxes)
+    med_top, med_bot = tops[len(tops) // 2], bots[len(bots) // 2]
+    band = max(8, med_bot - med_top)
+    tightened = []
+    for x, y, w, h in boxes:
+        y1 = y + h
+        if y < med_top - 0.12 * band:
+            y = med_top
+        if y1 > med_bot + 0.12 * band:
+            y1 = med_bot
+        if y1 - y > 4:
+            tightened.append((x, y, w, y1 - y))
+    return tightened or boxes
+
+
 def segment_plate(img, assume_bgr=False, prefer_dark_text=None, debug=False,
                   min_char_width_ratio=0.25):
     """
@@ -277,31 +366,19 @@ def segment_plate(img, assume_bgr=False, prefer_dark_text=None, debug=False,
     gray = to_gray(norm)
 
     bw, polarity = binarize(gray, prefer_dark_text)
-    bw = morph(bw, 3, "close")
+    # 先去掉外框再闭运算。先闭运算会把字和外框粘成一块，随后整块被当成边框删掉。
     bw = _clean(bw)
+    bw = morph(bw, 3, "close")
 
-    h, w = bw.shape
-    target_w = 0.55 * h                      # 车牌字符宽约为车高的 0.5~0.6
-    segs = _project_segments(bw)
-    segs = _merge_and_split(segs, bw, target_w)
-
-    # 过滤：高度太小（小圆点、噪点）或过窄
-    boxes = []
-    for (x0, x1) in segs:
-        sub = bw[:, x0:x1 + 1]
-        ys, xs = np.where(sub)
-        if len(ys) == 0:
-            continue
-        y0, y1 = ys.min(), ys.max()
-        hh = y1 - y0 + 1
-        ww = x1 - x0 + 1
-        if hh < 0.32 * h:                    # 字符高一般在车高的 40%~70%
-            continue
-        if ww < max(3.0, min_char_width_ratio * target_w):  # 过窄（小圆点、噪点、断笔）
-            continue
-        boxes.append((int(x0), int(y0), int(ww), int(hh)))
-
-    boxes.sort(key=lambda b: b[0])
+    boxes = _boxes_from_projection(bw, min_char_width_ratio)
+    cut = _two_row_cut(bw)
+    if cut is not None:
+        top = _boxes_from_projection(bw[:cut], min_char_width_ratio)
+        bottom = [(x, y + cut, w, h) for x, y, w, h in _boxes_from_projection(bw[cut:], min_char_width_ratio)]
+        if len(top) + len(bottom) > len(boxes):
+            boxes = top + bottom
+    boxes = _tighten_single_row(boxes)
+    boxes = _reading_order(boxes)
 
     chars = []
     for (x, y, ww, hh) in boxes:
@@ -318,8 +395,7 @@ def segment_plate(img, assume_bgr=False, prefer_dark_text=None, debug=False,
 
     result = {"chars": chars, "boxes": boxes, "count": count, "status": status}
     if debug:
-        result["stages"] = {"norm": norm, "gray": gray, "bw": bw,
-                            "segs": segs, "polarity": polarity}
+        result["stages"] = {"norm": norm, "gray": gray, "bw": bw, "polarity": polarity}
     return result
 
 

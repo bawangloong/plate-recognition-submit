@@ -122,13 +122,7 @@ class CharacterRecognizer:
             return {**base, "status": "no_characters", "warnings": ["未收到字符切片"]}
         if layout == "standard" and count not in (7, 8):
             return {**base, "status": "invalid_length", "warnings": ["常见车牌需 7 或 8 个字符，请检查 B 的分割结果"]}
-        results = []
-        for position, image in enumerate(characters):
-            allowed = None
-            if layout == "standard":
-                allowed = PROVINCES if position == 0 else LETTERS if position == 1 else DIGITS + LETTERS
-            result = self.recognize_char(image, allowed, top_k)
-            results.append({"position": position, **result})
+        results = self._match_layout(characters, layout, top_k)
         has_invalid = any(result["status"] == "invalid_input" for result in results)
         needs_review = any(result["status"] == "needs_review" for result in results)
         status = "partial_failure" if has_invalid else "needs_review" if needs_review else "ok"
@@ -136,6 +130,40 @@ class CharacterRecognizer:
         if layout == "standard":
             base["warnings"].append("位置约束仅覆盖常见民用 7/8 位结构，不验证全部号牌规则")
         return base
+
+    def _match_layout(self, characters, layout, top_k):
+        """7 位牌有两种合法结构：省份开头，或字母开头。取平均相似度更高的一种。"""
+        count = len(characters)
+        if layout != "standard" or count != 7:
+            allowed_at = None
+            if layout == "standard" and count == 8:
+                def allowed_at(position):
+                    if position == 0:
+                        return PROVINCES
+                    if position == 1:
+                        return LETTERS
+                    return DIGITS + LETTERS
+            return self._read(characters, allowed_at, top_k)
+
+        civilian = self._read(characters, lambda position: (
+            PROVINCES if position == 0 else LETTERS if position == 1 else DIGITS + LETTERS
+        ), top_k)
+        letter_led = self._read(characters, lambda position: (
+            LETTERS if position < 2 else DIGITS + LETTERS
+        ), top_k)
+        return letter_led if self._mean_similarity(letter_led) > self._mean_similarity(civilian) else civilian
+
+    def _read(self, characters, allowed_at, top_k):
+        results = []
+        for position, image in enumerate(characters):
+            allowed = None if allowed_at is None else allowed_at(position)
+            results.append({"position": position, **self.recognize_char(image, allowed, top_k)})
+        return results
+
+    @staticmethod
+    def _mean_similarity(results):
+        scores = [item["similarity"] for item in results if item.get("similarity") is not None]
+        return sum(scores) / len(scores) if scores else 0.0
 
 
 def main():

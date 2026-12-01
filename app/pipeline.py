@@ -264,12 +264,10 @@ class PlatePipeline:
         if recognition.get("status") == "partial_failure":
             plate["warnings"].append("有字符无法提取特征，已用 ? 占位")
 
-        # 误检抑制：既不是 7/8 位、匹配分数又低，按误检处理
-        accepted = True
-        if seg["count"] not in (6, 7, 8, 9) and plate["confidence"] < 0.42:
-            accepted = False
-        if not plate["text"].replace("?", "") and plate["confidence"] < 0.35:
-            accepted = False
+        # 字数不是 7 或 8 只说明牌型不常见，不因此把整块牌丢掉。
+        # 只有几乎对不上字符库、或者切出来的块太少时，才当成误检。
+        text = plate["text"].replace("?", "")
+        accepted = bool(text) and plate["confidence"] >= 0.30 and seg["count"] >= 4
         plate["_accepted"] = accepted
         plate["status"] = "ok" if accepted else "low_confidence"
         if not accepted:

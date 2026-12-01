@@ -45,8 +45,9 @@ def strip_plate_frame(crop: np.ndarray) -> np.ndarray:
         if area < 0.0005 * h * w:
             continue
         wide, tall = ww > 0.78 * w, hh > 0.78 * h
-        thin_h = hh < 0.16 * h
-        thin_w = ww < 0.16 * w
+        thin_h = hh < 0.12 * h
+        # 竖框只有几像素宽。车牌字符即使是“1”也比框线宽，不能按 16% 板宽去删。
+        thin_w = ww < 0.035 * w
         frame = (wide and tall) or (wide and thin_h) or (tall and thin_w)
         if not frame:
             continue
