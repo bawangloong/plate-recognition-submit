@@ -341,6 +341,37 @@ def _drop_stubs(boxes):
     return kept
 
 
+def _merge_short_row(boxes):
+    """双行牌的上排字更少，一个字常被切成左右两半。下排字的宽度用来判断该不该拼回去。"""
+    rows = _row_groups(boxes)
+    if len(rows) != 2:
+        return boxes
+    tall = max(rows, key=lambda row: float(np.median([item[3] for item in row])))
+    typical = float(np.median([item[2] for item in tall]))
+    if typical < 4:
+        return boxes
+    merged_rows = []
+    for row in rows:
+        row = sorted(row, key=lambda item: item[0])
+        if row is tall or len(row) < 2:
+            merged_rows.extend(row)
+            continue
+        merged = [row[0]]
+        for box in row[1:]:
+            px, py, pw, ph = merged[-1]
+            x, y, w, h = box
+            gap = x - (px + pw)
+            combined = x + w - px
+            narrow = pw < 0.9 * typical and w < 0.9 * typical
+            if -2 <= gap <= 3 and narrow and combined <= 1.45 * typical:
+                top = min(py, y)
+                merged[-1] = (px, top, combined, max(py + ph, y + h) - top)
+                continue
+            merged.append(box)
+        merged_rows.extend(merged)
+    return merged_rows
+
+
 def _merge_broken_glyphs(boxes):
     """左右两半中间只隔几像素，而且拼起来不超过这一行里最宽的一块，才是一个被切开的字。"""
     merged_rows = []
@@ -462,6 +493,7 @@ def segment_plate(img, assume_bgr=False, prefer_dark_text=None, debug=False,
     boxes = _tighten_single_row(boxes)
     boxes = _drop_stubs(boxes)
     boxes = _merge_broken_glyphs(boxes)
+    boxes = _merge_short_row(boxes)
     boxes = _reading_order(boxes)
 
     chars = []

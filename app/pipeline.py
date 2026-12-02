@@ -250,7 +250,22 @@ class PlatePipeline:
             plate["timings"]["total_ms"] = elapsed_ms(t0)
             plate["_accepted"] = False
             return plate
-        if seg["count"] not in (7, 8):
+        if seg["count"] == 0:
+            # 去框把整块牌抹掉时，退回没去框的矫正图。已经切出字的牌不走这里。
+            for candidate in (rectified, strip_plate_frame(rectified, keep_interior=True)):
+                try:
+                    alt_seg = segment_plate(
+                        candidate, assume_bgr=True, prefer_dark_text=prefer_dark,
+                        debug=True, min_char_width_ratio=0.10, lift_red=lift_red)
+                except Exception:
+                    LOG.debug("未去框时分割失败", exc_info=True)
+                    continue
+                if 5 <= alt_seg["count"] <= 10:
+                    crop = candidate
+                    plate["crop"] = crop
+                    seg = alt_seg
+                    break
+        elif seg["count"] not in (7, 8):
             try:
                 alt_seg = segment_plate(
                     strip_plate_frame(rectified, keep_interior=True),

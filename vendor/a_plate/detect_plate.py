@@ -29,6 +29,8 @@ MIN_PLATE_W = 60             # 原图中车牌最小宽度（像素），过小�
 MIN_PLATE_H = 16             # 原图中车牌最小高度（像素）
 RATIO_RANGE = (1.7, 4.8)     # 最终验收长宽比（标准牌 3.14，新能源 3.43）
 RATIO_INIT = (1.6, 4.6)      # 初筛范围（与验收一致）
+# 两行黄牌（大车、摩托、非机动车）可以接近正方形。别的颜色不放这么低。
+YELLOW_MIN_RATIO = 1.02
 IDEAL_RATIO = 3.2            # 评分用的理想长宽比
 RATIO_SIGMA = 0.7            # 长宽比评分的高斯宽度（越小越偏好标准牌）
 SCORE_THRESH = 0.45          # 综合得分阈值，低于则丢弃
@@ -388,7 +390,8 @@ def detect_plates(image_bgr: np.ndarray, verbose: bool = False) -> list:
         ratio = w / h
         # 颜色通道允许宽条（车牌与同色背景粘连）进入，后续用字符窗口收紧
         upper = 6.5 if channel == "color" else RATIO_INIT[1]
-        if not (RATIO_INIT[0] <= ratio <= upper):
+        lower = YELLOW_MIN_RATIO if channel == "color" and cname == "yellow" else RATIO_INIT[0]
+        if not (lower <= ratio <= upper):
             log(f"{tag} 拒绝:长宽比{ratio:.2f}")
             continue
         if abs(angle) > 45:  # 过大倾角暂不支持（报告中说明局限）
@@ -450,7 +453,8 @@ def detect_plates(image_bgr: np.ndarray, verbose: bool = False) -> list:
                         quad, w, h, ratio, angle = tq, e_top, e_left, r2, a2
 
         # 收紧后按严格长宽比/尺寸/倾角验收（初筛宽松，此处把关）
-        if not (RATIO_RANGE[0] <= ratio <= RATIO_RANGE[1]):
+        lower = YELLOW_MIN_RATIO if cname == "yellow" else RATIO_RANGE[0]
+        if not (lower <= ratio <= RATIO_RANGE[1]):
             log(f"{tag} 拒绝:收紧后长宽比{ratio:.2f}")
             continue
         if w / scale < MIN_PLATE_W or h / scale < MIN_PLATE_H or abs(angle) > 45:
