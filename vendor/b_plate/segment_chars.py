@@ -24,12 +24,18 @@ MIN_FG_RATIO, MAX_FG_RATIO = 0.03, 0.45
 
 
 # ---------------------------------------------------------------- 基础工具
-def to_gray(img):
-    """RGB -> 灰度（0-255 float -> uint8）"""
+def to_gray(img, lift_red=False):
+    """RGB -> 灰度。黑牌上的红字（使、领）亮度很低，需要时单独抬起来。"""
     arr = np.asarray(img).astype(np.float32)
     if arr.ndim == 3:
-        arr = 0.299 * arr[..., 0] + 0.587 * arr[..., 1] + 0.114 * arr[..., 2]
-    return arr.astype(np.uint8)
+        red, green, blue = arr[..., 0], arr[..., 1], arr[..., 2]
+        luma = 0.299 * red + 0.587 * green + 0.114 * blue
+        if lift_red:
+            red_ink = ((red > green + 60) & (red > blue + 60)
+                       & (red > 100) & (green < 110) & (blue < 110))
+            luma = np.where(red_ink, np.maximum(luma, red * 0.9), luma)
+        arr = luma
+    return np.clip(arr, 0, 255).astype(np.uint8)
 
 
 def otsu_threshold(gray):
@@ -405,7 +411,7 @@ def _tighten_single_row(boxes):
 
 
 def segment_plate(img, assume_bgr=False, prefer_dark_text=None, debug=False,
-                  min_char_width_ratio=0.25):
+                  min_char_width_ratio=0.25, lift_red=False):
     """
     分割单块车牌。
 
@@ -434,7 +440,7 @@ def segment_plate(img, assume_bgr=False, prefer_dark_text=None, debug=False,
         img = img[..., ::-1]
 
     norm = _normalize_size(img)
-    gray = to_gray(norm)
+    gray = to_gray(norm, lift_red=lift_red)
 
     bw, polarity = binarize(gray, prefer_dark_text)
     # 先去掉外框再闭运算。先闭运算会把字和外框粘成一块，随后整块被当成边框删掉。

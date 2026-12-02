@@ -235,8 +235,10 @@ class PlatePipeline:
         t = time.perf_counter()
         prefer_dark = is_dark_text_on_light_plate(color["color"]) if color["color"] != "unknown" else None
         try:
+            # 红字只出现在黑牌上。白牌和蓝牌上抬红会把暖色高光当成笔画。
+            lift_red = color["color"] == "black"
             seg = segment_plate(crop, assume_bgr=True, prefer_dark_text=prefer_dark,
-                                debug=True, min_char_width_ratio=0.10)
+                                debug=True, min_char_width_ratio=0.10, lift_red=lift_red)
         except Exception as exc:
             LOG.exception("字符分割失败")
             plate["segmentation"] = {"count": 0, "status": "error", "boxes": [], "chars": [],
@@ -253,7 +255,7 @@ class PlatePipeline:
                 alt_seg = segment_plate(
                     strip_plate_frame(rectified, keep_interior=True),
                     assume_bgr=True, prefer_dark_text=prefer_dark,
-                    debug=True, min_char_width_ratio=0.10)
+                    debug=True, min_char_width_ratio=0.10, lift_red=lift_red)
             except Exception:
                 LOG.debug("保留框内笔画后分割失败", exc_info=True)
                 alt_seg = None
