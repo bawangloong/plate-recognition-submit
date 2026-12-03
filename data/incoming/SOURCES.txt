@@ -43,12 +43,14 @@ scenes/wiki_trike_noplate.jpg
 
 按当前训练方案另加的图：
 
-chars/*/small70_*.jpg
-  从已经收进字库的清晰实拍切片缩小到 8×20。
+small_chars/*/small70_*.jpg
+  从清晰实拍切片缩小到 8×20，单独放在 small_chars。
   这是一块大约 70×25 的八位绿牌上，单个字的像素大小。
+  不进主字库。放进主字库会把冻结终测的皖AUJ299读成豫AUJ299。
 
-chars/*/small70_native_*.jpg
+small_chars/*/small70_native_*.jpg
   CCPD2020 里牌面本身就接近 70×25 的图，按原图像素切开，没有先放大。
+  同样只给小字库。豫这张小图归一化后是皖的形状，建小字库时跳过。
 
 chars/*/glare_*.jpg 和 chars/*/edge_*.jpg
   同一张高亮度绿牌切片。edge 是对 glare 做了局部对比，把发白后变淡的笔画提出来。

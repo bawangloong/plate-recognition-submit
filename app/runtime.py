@@ -44,6 +44,7 @@ BUNDLE = bundle_root()
 DATA_ROOT = writable_root()
 LIBRARY_PATH = BUNDLE / "vendor" / "c_char" / "character_library" / "library.npz"
 LIBRARY_JSON = BUNDLE / "vendor" / "c_char" / "character_library" / "library.json"
+LIBRARY_SMALL_PATH = BUNDLE / "vendor" / "c_char" / "character_library" / "library_small.npz"
 DEFAULT_RESULT_DIR = DATA_ROOT / "results"
 LOG_DIR = DATA_ROOT / "logs"
 

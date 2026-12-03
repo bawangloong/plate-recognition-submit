@@ -46,6 +46,10 @@ def import_photo_chars(samples, output=LIBRARY):
         for path in sorted(folder.iterdir()):
             if not path.is_file() or path.suffix.lower() not in IMAGE_SUFFIXES:
                 continue
+            # 8×20 的小字进主字库会把皖认成豫。它们只给单独的小字库用。
+            if path.name.startswith("small70"):
+                skipped += 1
+                continue
             try:
                 normalized, feature = character_feature(path)
             except (ValueError, OSError):

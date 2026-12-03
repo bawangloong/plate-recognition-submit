@@ -63,6 +63,16 @@ def _adds_glyphs(old_boxes, new_boxes) -> bool:
     return True
 
 
+def _plate_is_small(bbox) -> bool:
+    """原图上大约 70×25 的牌。矫正会把小牌放大，所以看检测框，不看矫正后的图。"""
+    if bbox is None or len(bbox) < 4:
+        return False
+    width, height = int(bbox[2]), int(bbox[3])
+    if width < height:
+        width, height = height, width
+    return 48 <= width <= 110 and 16 <= height <= 42 and width / max(height, 1) >= 2.0
+
+
 def _progress(cb, stage: str, fraction: float, detail: str = "") -> None:
     if cb is None:
         return
@@ -86,6 +96,13 @@ class PlatePipeline:
             self.recognizer = CharacterRecognizer(self.library_path)
         except Exception as exc:
             raise UserError("library_invalid", f"字符库加载失败：{exc}", repr(exc)) from exc
+        small_path = self.library_path.with_name("library_small.npz")
+        self.small_recognizer = None
+        if small_path.is_file():
+            try:
+                self.small_recognizer = CharacterRecognizer(small_path)
+            except Exception as exc:
+                LOG.warning("小字库未加载，小牌仍用主字库：%s", exc)
         self.backend = backend or load_backend()
         self.library_samples = len(getattr(self.recognizer, "labels", []))
         self.library_classes = len(getattr(self.recognizer, "class_indices", {}))
@@ -312,8 +329,11 @@ class PlatePipeline:
         _progress(progress, "字符识别", base + span * 0.75, f"第 {index + 1} 块")
         t = time.perf_counter()
         layout = "standard" if seg["count"] in (7, 8) else "unrestricted"
+        use_small = self.small_recognizer is not None and _plate_is_small(det.get("bbox"))
+        recognizer = self.small_recognizer if use_small else self.recognizer
+        plate["char_library"] = "small" if use_small else "main"
         try:
-            recognition = self.recognizer.recognize_chars(seg["chars"], layout=layout, top_k=3)
+            recognition = recognizer.recognize_chars(seg["chars"], layout=layout, top_k=3)
         except Exception as exc:
             LOG.exception("字符识别失败")
             recognition = {"text": "", "status": "recognize_failed",

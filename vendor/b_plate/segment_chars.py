@@ -271,10 +271,28 @@ def _boxes_from_components(bw):
     return [box for box in raw if box[3] >= 0.62 * typical]
 
 
-def _boxes_from_projection(bw, min_char_width_ratio):
+def _row_target_width(bw, hanzi):
+    """这一排自己的字宽。上排汉字接近行高，下排数字用本排已经分开的笔画。"""
+    height = bw.shape[0]
+    floor = (0.85 if hanzi else 0.50) * height
+    widths = []
+    for x0, x1 in _project_segments(bw):
+        width = x1 - x0 + 1
+        if width >= max(3, 0.18 * height):
+            widths.append(width)
+    solid = [width for width in widths if floor <= width <= 1.6 * floor]
+    if solid:
+        return float(np.median(solid))
+    if len(widths) >= 3 and not hanzi:
+        return float(np.median(widths))
+    return floor
+
+
+def _boxes_from_projection(bw, min_char_width_ratio, target_w=None):
     """对一张已经是单行的二值图做垂直投影，得到字符框。"""
     h = bw.shape[0]
-    target_w = 0.55 * h
+    if target_w is None:
+        target_w = 0.55 * h
     boxes = []
     for x0, x1 in _merge_and_split(_project_segments(bw), bw, target_w):
         sub = bw[:, x0:x1 + 1]
@@ -342,18 +360,25 @@ def _drop_stubs(boxes):
 
 
 def _merge_short_row(boxes):
-    """双行牌的上排字更少，一个字常被切成左右两半。下排字的宽度用来判断该不该拼回去。"""
+    """上排按上排自己的字宽把切开的笔画拼回去，不用下排数字的宽度。"""
     rows = _row_groups(boxes)
     if len(rows) != 2:
         return boxes
-    tall = max(rows, key=lambda row: float(np.median([item[3] for item in row])))
-    typical = float(np.median([item[2] for item in tall]))
-    if typical < 4:
-        return boxes
+    short = min(rows, key=len)
     merged_rows = []
     for row in rows:
         row = sorted(row, key=lambda item: item[0])
-        if row is tall or len(row) < 2:
+        if len(row) < 2:
+            merged_rows.extend(row)
+            continue
+        row_h = float(np.median([item[3] for item in row]))
+        widths = sorted(item[2] for item in row)
+        if row is short:
+            whole = [item for item in widths if item >= 0.75 * row_h]
+            typical = float(np.median(whole)) if whole else row_h * 0.90
+        else:
+            typical = float(np.median(widths))
+        if typical < 4:
             merged_rows.extend(row)
             continue
         merged = [row[0]]
@@ -486,10 +511,15 @@ def segment_plate(img, assume_bgr=False, prefer_dark_text=None, debug=False,
         boxes = components
     cut = _two_row_cut(bw)
     if cut is not None:
-        top = _boxes_from_projection(bw[:cut], min_char_width_ratio)
-        bottom = [(x, y + cut, w, h) for x, y, w, h in _boxes_from_projection(bw[cut:], min_char_width_ratio)]
-        if len(top) + len(bottom) > len(boxes):
-            boxes = top + bottom
+        top_bw, bottom_bw = bw[:cut], bw[cut:]
+        top = _boxes_from_projection(
+            top_bw, min_char_width_ratio, _row_target_width(top_bw, hanzi=True))
+        bottom = [(x, y + cut, w, h) for x, y, w, h in _boxes_from_projection(
+            bottom_bw, min_char_width_ratio, _row_target_width(bottom_bw, hanzi=False))]
+        two_row = top + bottom
+        # 上排按自己的字宽切开之后，块数可以比整牌七等分少。两排都有字就用这个切法。
+        if len(top) >= 1 and len(bottom) >= 3 and 4 <= len(two_row) <= 8:
+            boxes = two_row
     boxes = _tighten_single_row(boxes)
     boxes = _drop_stubs(boxes)
     boxes = _merge_broken_glyphs(boxes)
