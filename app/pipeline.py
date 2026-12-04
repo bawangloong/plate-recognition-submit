@@ -51,41 +51,53 @@ def _civilian_eight(text: str) -> bool:
 
 
 def _separate_glued(crop_bgr, recognizer, prefer_dark: bool):
-    """深色字被整牌阈值粘成一块时，换一个全局阈值再切。
+    """深色字被整牌阈值粘成一块时，换切法再认一次。
 
-    只在已经切出 4 到 6 个字、读数也过了置信度时才调用。
-    墨迹占比落在平时能分开的范围里，而且刚好是 8 位民用牌，才比较。
-    好几刀都能切开时，留平均分最高的那一刀。最高分仍不到收回外扩时
-    用的 0.84，就保持原来的切法。7 位和 8 位已经切开的牌不从这里进。
+    先换全局阈值。整牌一道阈值仍分不开时，背景的深浅会把笔画连在一起，
+    再减掉缓变的底色后切一刀。墨迹占比落在平时能分开的范围里，而且刚好
+    是 8 位民用牌，才比较。好几刀都能切开时，留平均分最高的那一刀。
+    最高分仍不到收回外扩时用的 0.84，就保持原来的切法。
+    已经切开的 8 位牌不从这里进。7 位要调用时，由外面再确认新的平均分
+    明显高于原来的 7 位。
     """
     if not prefer_dark:
         return None
     from vendor.b_plate.segment_chars import _cut_chars, _norm_char, _normalize_size, to_gray
     gray = to_gray(_normalize_size(cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB)))
-    lo = int(gray.min()) + 5
-    hi = int(np.percentile(gray, 75))
     best = None
     best_sim = 0.0
-    for threshold in range(lo, hi, 4):
-        ink = gray <= threshold
+
+    def consider(ink):
+        nonlocal best, best_sim
         if not (0.04 <= float(ink.mean()) <= 0.40):
-            continue
+            return
         boxes, cut = _cut_chars(ink, 0.10)
         if len(boxes) != 8:
-            continue
+            return
         chars = [_norm_char(cut[y:y + h, x:x + w]) for x, y, w, h in boxes]
         try:
             recognition = recognizer.recognize_chars(chars, layout="standard", top_k=3)
         except Exception:
-            LOG.debug("换阈值后识别失败", exc_info=True)
-            continue
+            LOG.debug("换切法后识别失败", exc_info=True)
+            return
         text = recognition.get("text") or ""
         if not _civilian_eight(text):
-            continue
+            return
         similarity = _mean_similarity(recognition)
         if similarity > best_sim:
             best_sim = similarity
             best = (recognition, chars, boxes)
+
+    lo = int(gray.min()) + 5
+    hi = int(np.percentile(gray, 75))
+    for threshold in range(lo, hi, 4):
+        consider(gray <= threshold)
+    # 缓变的底色减掉之后，细笔画和绿底才分开。sigma 取两档，避免只对着一张牌。
+    for sigma in (12, 18):
+        blur = cv2.GaussianBlur(gray, (0, 0), sigma)
+        flat = np.clip(gray.astype(np.int16) - blur.astype(np.int16) + 128, 0, 255)
+        _, bw = cv2.threshold(flat.astype(np.uint8), 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+        consider(bw > 0)
     if best is None or best_sim < 0.84:
         return None
     recognition, chars, boxes = best
@@ -781,6 +793,32 @@ class PlatePipeline:
                 and not getattr(det.get("_region"), "washed", False)):
             separated = _separate_glued(plate.get("crop"), recognizer, True)
             if separated is not None:
+                recognition, chars, boxes = separated
+                seg = {
+                    "count": 8,
+                    "status": "ok",
+                    "boxes": boxes,
+                    "chars": chars,
+                }
+                plate["segmentation"] = {
+                    "count": 8,
+                    "status": "ok",
+                    "boxes": [list(map(int, b)) for b in boxes],
+                    "message": "",
+                }
+                plate["chars"] = chars
+                plate["recognition"] = recognition
+                plate["text"] = recognition.get("text", "") or ""
+        # 7 位里少切了一个字时，同样换阈值、减底色。新的 8 位要到 0.90，
+        # 并且高于现在这 7 位，才换。读得稳的 7 位牌不动。
+        elif (seg["count"] == 7 and plate.get("confidence", 0) >= 0.30
+                and color["color"] in ("green", "white")
+                and prefer_dark
+                and not getattr(det.get("_region"), "washed", False)):
+            separated = _separate_glued(plate.get("crop"), recognizer, True)
+            current_sim = _mean_similarity(plate.get("recognition") or {})
+            new_sim = _mean_similarity(separated[0]) if separated is not None else 0.0
+            if separated is not None and new_sim >= 0.90 and new_sim > current_sim:
                 recognition, chars, boxes = separated
                 seg = {
                     "count": 8,
