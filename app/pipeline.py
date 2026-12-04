@@ -38,6 +38,18 @@ from .runtime import LIBRARY_PATH, UserError, elapsed_ms, read_image_bgr, setup_
 LOG = setup_logging()
 
 
+def _mean_similarity(recognition: dict) -> float:
+    scores = [item.get("similarity") for item in recognition.get("characters", [])
+              if item.get("similarity") is not None]
+    return sum(scores) / len(scores) if scores else 0.0
+
+
+def _civilian_eight(text: str) -> bool:
+    """8 位普通民用牌：首字是省份汉字，第二位是字母。"""
+    return (len(text) == 8 and not text[0].isascii()
+            and text[1].isascii() and text[1].isalpha())
+
+
 def _one_insertion(shorter: str, longer: str) -> bool:
     """longer 比 shorter 只多一个字符，其余字符顺序不变。"""
     if len(longer) != len(shorter) + 1:
@@ -400,7 +412,15 @@ class PlatePipeline:
                 and local_seg["count"] == 8
                 and _one_insertion(current_text, local_text)
             )
-            if inserted_one:
+            # 整牌阈值只剩两三块时，字是连在一起的。局部阈值切出完整 8 位才换上。
+            rescued = (
+                local_rec is not None
+                and seg["count"] <= 4
+                and local_seg["count"] == 8
+                and _civilian_eight(local_text)
+                and _mean_similarity(local_rec) >= 0.84
+            )
+            if inserted_one or rescued:
                 seg = local_seg
                 recognition = local_rec
                 plate["segmentation"] = {
@@ -415,11 +435,26 @@ class PlatePipeline:
             elif (local_rec is not None and seg["count"] == 8
                   and local_seg["count"] == 8):
                 changed = False
+                if (len(current_text) == 8 and len(local_text) == 8
+                        and current_text[1:] == local_text[1:]
+                        and current_text[0] != local_text[0]
+                        and not current_text[0].isascii()
+                        and not local_text[0].isascii()):
+                    current = recognition["characters"][0]
+                    other = local_rec["characters"][0]
+                    if (other.get("similarity") or 0) > (current.get("similarity") or 0) + 0.01:
+                        recognition["characters"][0] = other
+                        plate["chars"][0] = local_seg["chars"][0]
+                        changed = True
                 for index, (current, other) in enumerate(
                         zip(recognition["characters"], local_rec["characters"])):
                     if current.get("label") == other.get("label"):
                         continue
-                    # 只在字母和数字之间换。省字换成 1 或另一个省，局部阈值并没有更可信。
+                    # 第三位的 D/F 是按 8 位牌的位置留下的。局部阈值常把这一笔抹成 0，不能改回去。
+                    if (index == 2 and current.get("label") in ("D", "F")
+                            and other.get("label") == "0"):
+                        continue
+                    # 其余位置只在字母和数字之间换。单独一个省字换成另一个省，上面已经处理。
                     if not (current.get("label", "").isascii() and other.get("label", "").isascii()):
                         continue
                     current_margin = current.get("margin") or 0

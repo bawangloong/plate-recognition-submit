@@ -228,9 +228,14 @@ def _tighten_wide_by_chars(gray: np.ndarray, quad: np.ndarray):
             for x in range(0, cw - ww + 1, max(2, cw // 20)):
                 win = gcrop[y:y + wh, x:x + ww]
                 cc = _cc_char_count(win)
+                # 绿牌笔画连在一起时连通域很少，但竖直投影仍有一串字峰。
+                evidence = cc
                 if cc < 5:
-                    continue
-                sc = math.exp(-((cc - 9.0) / 3.0) ** 2) * (0.7 + 0.3 * area_frac)
+                    bands = _char_band_count(win)
+                    if not (8 <= bands <= 16):
+                        continue
+                    evidence = bands
+                sc = math.exp(-((evidence - 9.0) / 3.0) ** 2) * (0.7 + 0.3 * area_frac)
                 if sc > best_score:
                     best_score, best = sc, (x, y, ww, wh)
     if best is None:
@@ -466,6 +471,9 @@ def detect_plates(image_bgr: np.ndarray, verbose: bool = False) -> list:
         best_color = max(color_ratios, key=color_ratios.get)
         color_ratio = color_ratios[best_color]
         hint = _ring_color(masks, quad)
+        # 外环落在白框上时认不出底色，但框内已经有大片蓝、黄或绿。
+        if hint == "unknown" and color_ratio >= 0.45 and best_color in ("blue", "yellow", "green"):
+            hint = best_color
 
         # 底色覆盖率门槛：真实车牌必有明确底色，无明确牌色的多为背景纹理
         if color_ratio < MIN_COLOR_RATIO or hint == "unknown":
@@ -481,13 +489,21 @@ def detect_plates(image_bgr: np.ndarray, verbose: bool = False) -> list:
 
         crop = _rot_crop(gray, quad, 160, 50)
         cc = _cc_char_count(crop)
-        if cc < 3:
+        bands = _char_band_count(crop)
+        # 只放行比例像单行绿牌、底色也实的框。大方块即使字峰多也不从这里进。
+        merged_green = (
+            cc < 3
+            and hint == "green"
+            and color_ratio >= 0.50
+            and 2.8 <= ratio <= 4.4
+            and 8 <= bands <= 16
+        )
+        if cc < 3 and not merged_green:
             log(f"{tag} 拒绝:连通域字符{cc}<3 (hint={hint})")
             continue  # 字符结构不足：背景色块/广告牌大字/字符碎片
         if hint == "white" and cc < 5:
             log(f"{tag} 拒绝:白牌字符{cc}<5 (hint={hint})")
             continue  # 白牌须有清晰多字符，排除白色背景弱纹理
-        bands = _char_band_count(crop)
         if not (4 <= bands <= 18):
             log(f"{tag} 拒绝:字符峰{bands} (cc={cc},hint={hint})")
             continue
@@ -539,31 +555,35 @@ def detect_plates(image_bgr: np.ndarray, verbose: bool = False) -> list:
         if bw > FULL_WIDTH_FRAC * w0 and bh < 0.25 * h0:
             log(f"{tag} 拒绝:全图宽色带 bw={bw}/{w0} bh={bh}/{h0}")
             continue
+        # 连笔放行的框只用来补漏检，后面不替换已经留下的框。
+        stored_cc = max(cc, 7) if merged_green else cc
         results.append((PlateRegion(bbox=(x, y, bw, bh),
                                     quad=quad0.tolist(),
                                     angle=angle, score=score, color_hint=hint),
-                        channel, cc))
+                        channel, stored_cc, merged_green))
 
     # NMS 去重 + 双向包含关系去重（碎片框可能得分更高先入列）
     # 重叠时优先保留颜色通道的几何（底色掩码给出整牌边界，边缘通道常只覆盖字符区）
-    results.sort(key=lambda t: t[0].score, reverse=True)
+    results.sort(key=lambda t: (t[3], -t[0].score))
     kept = []
-    for r, rch, rcc in results:
+    for r, rch, rcc, rescued in results:
         dup = False
-        for j, (k, kch, kcc) in enumerate(kept):
+        if rescued and any(_iou_quad_bbox(r.bbox, k.bbox) > NMS_IOU for k, _, _, _ in kept):
+            continue
+        for j, (k, kch, kcc, _) in enumerate(kept):
             if _iou_quad_bbox(r.bbox, k.bbox) > NMS_IOU:
                 rw, rh = r.bbox[2], r.bbox[3]
                 kw, kh = k.bbox[2], k.bbox[3]
                 same_row = abs(rh - kh) < 0.35 * max(rh, kh, 1)
                 # 同一行里更宽、分数接近的框是整牌，窄框往往只盖住一种底色。
-                if same_row and rw > kw * 1.2 and r.score >= k.score * 0.75:
+                if same_row and rw > kw * 1.2 and r.score >= k.score * 0.75 and not rescued:
                     r.score = max(r.score, k.score)
-                    kept[j] = (r, rch, rcc)
+                    kept[j] = (r, rch, rcc, False)
                 elif same_row and kw > rw * 1.2 and k.score >= r.score * 0.75:
                     pass
-                elif rch == "color" and kch == "edge":
+                elif rch == "color" and kch == "edge" and not rescued:
                     r.score = max(r.score, k.score)
-                    kept[j] = (r, rch, rcc)
+                    kept[j] = (r, rch, rcc, False)
                 dup = True
                 break
             cx, cy = r.bbox[0] + r.bbox[2] / 2, r.bbox[1] + r.bbox[3] / 2
@@ -574,21 +594,76 @@ def detect_plates(image_bgr: np.ndarray, verbose: bool = False) -> list:
                 break
             kcx, kcy = kx + kw2 / 2, ky + kh2 / 2
             rx, ry, rw2, rh2 = r.bbox
-            if rx <= kcx <= rx + rw2 and ry <= kcy <= ry + rh2 and ka < 0.6 * ra:
-                kept[j] = (r, rch, rcc)  # 已保留的是碎片，用更大的完整框替换
+            if rx <= kcx <= rx + rw2 and ry <= kcy <= ry + rh2 and ka < 0.6 * ra and not rescued:
+                kept[j] = (r, rch, rcc, False)  # 已保留的是碎片，用更大的完整框替换
                 dup = True
                 break
         if not dup:
-            kept.append((r, rch, rcc))
+            kept.append((r, rch, rcc, rescued))
         if len(kept) >= MAX_PLATES:
             break
 
     # 抑制相对主牌极小且字符少的碎片（如车身小贴纸），保留正常多车牌
     if len(kept) > 1:
-        max_area = max(r.bbox[2] * r.bbox[3] for r, _, _ in kept)
-        kept = [(r, ch, cc) for r, ch, cc in kept
+        max_area = max(r.bbox[2] * r.bbox[3] for r, _, _, _ in kept)
+        kept = [(r, ch, cc, rescued) for r, ch, cc, rescued in kept
                 if not (cc < 6 and r.bbox[2] * r.bbox[3] < 0.2 * max_area)]
-    return [r for r, _, _ in kept]
+    kept_regions = [r for r, _, _, _ in kept]
+    return [_extend_short_green(image_bgr, r) for r in kept_regions]
+
+
+def _extend_short_green(image_bgr: np.ndarray, region):
+    """边缘轮廓常常只盖住绿牌右侧的数字。底色还在向左延续时，把框补回整牌。
+
+    只处理接近水平、长宽比偏短的绿牌。已经够宽的框、倾斜的框不动。
+    """
+    if region.color_hint != "green" or abs(region.angle) > 12:
+        return region
+    x, y, w, h = region.bbox
+    if h < 16 or w / max(h, 1) >= 3.15:
+        return region
+    hsv = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2HSV)
+    low, high = COLOR_RANGES["green"][0]
+    mask = cv2.inRange(hsv, np.array(low), np.array(high))
+    y0, y1 = max(0, y), min(mask.shape[0], y + h)
+    if y1 - y0 < 8:
+        return region
+    col = (mask[y0:y1] > 0).mean(axis=0)
+    gap_limit = max(8, int(0.18 * h))
+
+    def walk(start, step):
+        last = start
+        gap = 0
+        i = start
+        while 0 <= i + step < col.size:
+            i += step
+            if col[i] > 0.35:
+                last = i
+                gap = 0
+            else:
+                gap += 1
+                if gap > gap_limit:
+                    break
+        return last
+
+    left = walk(x, -1)
+    right = walk(min(col.size - 1, x + w - 1), 1)
+    new_w = right - left + 1
+    if new_w < w * 1.12 or new_w > w * 1.85:
+        return region
+    ratio = new_w / h
+    if not (2.6 <= ratio <= 4.6):
+        return region
+    # 加长之后字峰没有变多，说明多出来的是车身绿色，不是被切掉的字。
+    gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
+    old_bands = _char_band_count(gray[y0:y1, x:x + w])
+    new_bands = _char_band_count(gray[y0:y1, left:right + 1])
+    if new_bands < old_bands + 2:
+        return region
+    region.bbox = (int(left), int(y), int(new_w), int(h))
+    region.quad = [[float(left), float(y)], [float(right), float(y)],
+                   [float(right), float(y + h)], [float(left), float(y + h)]]
+    return region
 
 
 def draw_regions(image_bgr: np.ndarray, regions: list) -> np.ndarray:
