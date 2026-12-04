@@ -50,6 +50,16 @@ def _civilian_eight(text: str) -> bool:
             and text[1].isascii() and text[1].isalpha())
 
 
+def _washed_read_ok(text: str) -> bool:
+    """反光补回来的框，读数要像一块牌：7 到 9 个字，前两位里有汉字。
+
+    只剩一串数字、对不上省份的，是反光把字切散了，不留下。
+    """
+    if not (7 <= len(text) <= 9):
+        return False
+    return any(not ch.isascii() for ch in text[:2])
+
+
 def _one_insertion(shorter: str, longer: str) -> bool:
     """longer 比 shorter 只多一个字符，其余字符顺序不变。"""
     if len(longer) != len(shorter) + 1:
@@ -476,6 +486,9 @@ class PlatePipeline:
 
         text = plate["text"].replace("?", "")
         accepted = bool(text) and plate["confidence"] >= 0.30 and seg["count"] >= 4
+        region = det.get("_region")
+        if accepted and getattr(region, "washed", False) and not _washed_read_ok(text):
+            accepted = False
         plate["_accepted"] = accepted
         plate["status"] = "ok" if accepted else "low_confidence"
         if not accepted:

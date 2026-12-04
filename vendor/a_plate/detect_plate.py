@@ -537,13 +537,31 @@ def detect_plates(image_bgr: np.ndarray, verbose: bool = False) -> list:
         if color_ratio < MIN_COLOR_RATIO or hint == "unknown":
             log(f"{tag} 拒绝:底色覆盖{color_ratio:.2f}/hint={hint}")
             continue
-        # 白牌候选须有黑色字符结构，排除白色引擎盖/天空/保险杠等纯色背景
+        # 白牌候选须有黑色字符结构，排除白色引擎盖/天空/保险杠等纯色背景。
+        # 绿牌被照白之后笔画不低于 100，这块轮廓往往只剩右侧数字。
+        # 只在同样亮的区域里把笔画补回去；补不成整牌就仍然丢掉。
+        washed = False
         if hint == "white":
             gcrop = _rot_crop(gray, quad, 120, 40)
             dark_frac = float(np.count_nonzero(gcrop < 100)) / gcrop.size
             if not (0.06 <= dark_frac <= 0.55):
-                log(f"{tag} 拒绝:白底暗字占比{dark_frac:.2f}不符")
-                continue
+                extended = None
+                if dark_frac < 0.06 and abs(angle) <= 12:
+                    extended = _extend_washed_quad(gray, quad)
+                if extended is None:
+                    log(f"{tag} 拒绝:白底暗字占比{dark_frac:.2f}不符")
+                    continue
+                quad, w, h, angle = _quad_norm(extended)
+                ratio = w / h
+                tag = (f"{channel}/{cname} bbox~({int(quad[:,0].min()/scale)},"
+                       f"{int(quad[:,1].min()/scale)},{int(w/scale)},{int(h/scale)})")
+                if not (RATIO_RANGE[0] <= ratio <= RATIO_RANGE[1]):
+                    log(f"{tag} 拒绝:反光补全后长宽比{ratio:.2f}")
+                    continue
+                if w / scale < MIN_PLATE_W or h / scale < MIN_PLATE_H:
+                    log(f"{tag} 拒绝:反光补全后尺寸")
+                    continue
+                washed = True
 
         crop = _rot_crop(gray, quad, 160, 50)
         cc = _cc_char_count(crop)
@@ -557,7 +575,7 @@ def detect_plates(image_bgr: np.ndarray, verbose: bool = False) -> list:
             and 8 <= bands <= 16
         )
         from_window = False
-        if cc < 3 and not merged_green:
+        if cc < 3 and not merged_green and not washed:
             # 整块绿连着车身时字数是 0。只在块里再找一块真正有字的窗。
             # 这种窗只用来补没有框的牌，不能换掉已经留下的框。
             found = None
@@ -586,7 +604,7 @@ def detect_plates(image_bgr: np.ndarray, verbose: bool = False) -> list:
                 log(f"{tag} 拒绝:窗内字符 cc={cc} bands={bands}")
                 continue
             from_window = True
-        if hint == "white" and cc < 5:
+        if hint == "white" and cc < 5 and not washed:
             log(f"{tag} 拒绝:白牌字符{cc}<5 (hint={hint})")
             continue  # 白牌须有清晰多字符，排除白色背景弱纹理
         if not (4 <= bands <= 18):
@@ -644,10 +662,12 @@ def detect_plates(image_bgr: np.ndarray, verbose: bool = False) -> list:
         stored_cc = max(cc, 7) if merged_green else cc
         # 从大块绿里挖出来的窗只补漏检，重叠时不能换掉已经留下的框。
         rescued = merged_green or from_window
-        results.append((PlateRegion(bbox=(x, y, bw, bh),
-                                    quad=quad0.tolist(),
-                                    angle=angle, score=score, color_hint=hint),
-                        channel, stored_cc, rescued))
+        region = PlateRegion(bbox=(x, y, bw, bh),
+                             quad=quad0.tolist(),
+                             angle=angle, score=score, color_hint=hint)
+        if washed:
+            region.washed = True
+        results.append((region, channel, stored_cc, rescued))
 
     # NMS 去重 + 双向包含关系去重（碎片框可能得分更高先入列）
     # 重叠时优先保留颜色通道的几何（底色掩码给出整牌边界，边缘通道常只覆盖字符区）
@@ -697,6 +717,95 @@ def detect_plates(image_bgr: np.ndarray, verbose: bool = False) -> list:
                 if not (cc < 6 and r.bbox[2] * r.bbox[3] < 0.2 * max_area)]
     kept_regions = [r for r, _, _, _ in kept]
     return [_extend_short_green(image_bgr, r) for r in kept_regions]
+
+
+def _extend_washed_quad(gray: np.ndarray, quad: np.ndarray):
+    """反光把绿牌照成白底时，轮廓常常只剩下右侧数字。
+
+    往左右沿竖直笔画补。补出去的一列必须仍和这块一样亮，否则会顺着车身的棱走出去。
+    补完还要有一整排字峰。补不成就返回 None，调用方继续丢掉这块。
+    """
+    quad = np.asarray(quad, dtype=np.float32)
+    x0 = int(round(float(quad[:, 0].min())))
+    y0 = int(round(float(quad[:, 1].min())))
+    x1 = int(round(float(quad[:, 0].max())))
+    y1 = int(round(float(quad[:, 1].max())))
+    height, width = gray.shape[:2]
+    x0, y0 = max(0, x0), max(0, y0)
+    x1, y1 = min(width, x1), min(height, y1)
+    w, h = x1 - x0, y1 - y0
+    if h < 12 or w < 40:
+        return None
+    band = gray[y0:y1]
+    edge = np.abs(cv2.Sobel(band, cv2.CV_32F, 1, 0, ksize=3)).mean(axis=0)
+    edge = np.convolve(edge, np.ones(5) / 5, mode="same")
+    inside = edge[x0:x1]
+    if inside.size < 8:
+        return None
+    level = float(np.percentile(inside, 35))
+    if level < 12:
+        return None
+    old_bands = _char_band_count(gray[y0:y1, x0:x1])
+    if old_bands < 6:
+        return None
+    # 只补几乎被照白的牌。普通白字或车身的中等亮度不从这里进。
+    fragment = gray[y0:y1, x0:x1]
+    bright = float(np.median(fragment))
+    if bright < 205 or float(np.count_nonzero(fragment > 200)) / fragment.size < 0.50:
+        return None
+    floor = bright - 55.0
+    thresh = 0.50 * level
+    gap_limit = max(6, int(0.16 * w))
+    max_add = int(0.90 * w)
+
+    def walk(start, step):
+        last = start
+        gap = 0
+        added = 0
+        i = start
+        while added < max_add and 0 <= i + step < edge.size:
+            i += step
+            added += 1
+            column = gray[y0:y1, i]
+            on_plate = float(np.median(column)) >= floor and edge[i] >= thresh
+            if on_plate:
+                last = i
+                gap = 0
+            else:
+                gap += 1
+                if gap > gap_limit:
+                    break
+        return last
+
+    left = walk(x0, -1)
+    right = walk(min(edge.size - 1, x1 - 1), 1)
+    new_w = right - left + 1
+    if new_w < w * 1.15 or new_w > w * 1.85:
+        return None
+    # 补宽之后框会变得过扁。只向下上各补一点，补到普通单行牌的比例为止。
+    # 高度按补全前的宽度算，避免后面收回左边时把字裁矮。
+    target_h = int(round(new_w / 3.8))
+    pad = max(0, (target_h - h) // 2)
+    pad = min(pad, int(0.40 * h))
+    top = max(0, y0 - pad)
+    bot = min(height, y1 + pad)
+    # 左边常常多跨进一条牌框，切字时会在省份前多读出一个字。只收回补出来的那一段。
+    trim = min(max(0, x0 - left), max(4, int(0.06 * new_w)))
+    left += trim
+    new_w = right - left + 1
+    new_h = bot - top
+    # 补完仍只有半截牌时不收。检测图长边是 1024，整牌大约 170×48 以上。
+    if new_w < 170 or new_h < 48 or not (2.6 <= new_w / new_h <= 4.6):
+        return None
+    crop = gray[top:bot, left:right + 1]
+    bands = _char_band_count(crop)
+    # 字峰必须仍是一整排。连通域太少说明笔画糊成一块，切出来也不是牌，不收。
+    if bands < max(12, old_bands) or bands > 16 or _cc_char_count(crop) < 5:
+        return None
+    return np.array(
+        [[left, top], [right, top], [right, bot - 1], [left, bot - 1]],
+        dtype=np.float32,
+    )
 
 
 def _extend_short_green(image_bgr: np.ndarray, region):
