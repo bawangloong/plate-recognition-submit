@@ -54,15 +54,18 @@ def _separate_glued(crop_bgr, recognizer, prefer_dark: bool):
     """深色字被整牌阈值粘成一块时，换切法再认一次。
 
     先换全局阈值。整牌一道阈值仍分不开时，背景的深浅会把笔画连在一起，
-    再减掉缓变的底色后切一刀。墨迹占比落在平时能分开的范围里，而且刚好
-    是 8 位民用牌，才比较。好几刀都能切开时，留平均分最高的那一刀。
-    最高分仍不到收回外扩时用的 0.84，就保持原来的切法。
-    已经切开的 8 位牌不从这里进。7 位要调用时，由外面再确认新的平均分
-    明显高于原来的 7 位。
+    再减掉缓变的底色后切一刀。仍然没有够格的 8 位时，笔画往往只剩一圈
+    空心，投影就切成几小段。把细孔合上再切一刀。已经有不低于 0.84 的
+    8 位就不再合，避免换掉已经分开的牌。
+    墨迹占比落在平时能分开的范围里，而且刚好是 8 位民用牌，才比较。
+    好几刀都能切开时，留平均分最高的那一刀。最高分仍不到收回外扩时用的
+    0.84，就保持原来的切法。已经切开的 8 位牌不从这里进。7 位要调用时，
+    由外面再确认新的平均分明显高于原来的 7 位。
     """
     if not prefer_dark:
         return None
-    from vendor.b_plate.segment_chars import _cut_chars, _norm_char, _normalize_size, to_gray
+    from vendor.b_plate.segment_chars import (
+        _cut_chars, _norm_char, _normalize_size, morph, to_gray)
     gray = to_gray(_normalize_size(cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB)))
     best = None
     best_sim = 0.0
@@ -98,6 +101,9 @@ def _separate_glued(crop_bgr, recognizer, prefer_dark: bool):
         flat = np.clip(gray.astype(np.int16) - blur.astype(np.int16) + 128, 0, 255)
         _, bw = cv2.threshold(flat.astype(np.uint8), 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
         consider(bw > 0)
+    if best is None or best_sim < 0.84:
+        for threshold in range(lo, hi, 4):
+            consider(morph(gray <= threshold, 5, "close"))
     if best is None or best_sim < 0.84:
         return None
     recognition, chars, boxes = best
