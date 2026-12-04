@@ -50,6 +50,48 @@ def _civilian_eight(text: str) -> bool:
             and text[1].isascii() and text[1].isalpha())
 
 
+def _separate_glued(crop_bgr, recognizer, prefer_dark: bool):
+    """深色字被整牌阈值粘成一块时，换一个全局阈值再切。
+
+    只在已经切出 4 到 6 个字、读数也过了置信度时才调用。
+    墨迹占比落在平时能分开的范围里，而且刚好是 8 位民用牌，才比较。
+    好几刀都能切开时，留平均分最高的那一刀。最高分仍不到收回外扩时
+    用的 0.84，就保持原来的切法。7 位和 8 位已经切开的牌不从这里进。
+    """
+    if not prefer_dark:
+        return None
+    from vendor.b_plate.segment_chars import _cut_chars, _norm_char, _normalize_size, to_gray
+    gray = to_gray(_normalize_size(cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB)))
+    lo = int(gray.min()) + 5
+    hi = int(np.percentile(gray, 75))
+    best = None
+    best_sim = 0.0
+    for threshold in range(lo, hi, 4):
+        ink = gray <= threshold
+        if not (0.04 <= float(ink.mean()) <= 0.40):
+            continue
+        boxes, cut = _cut_chars(ink, 0.10)
+        if len(boxes) != 8:
+            continue
+        chars = [_norm_char(cut[y:y + h, x:x + w]) for x, y, w, h in boxes]
+        try:
+            recognition = recognizer.recognize_chars(chars, layout="standard", top_k=3)
+        except Exception:
+            LOG.debug("换阈值后识别失败", exc_info=True)
+            continue
+        text = recognition.get("text") or ""
+        if not _civilian_eight(text):
+            continue
+        similarity = _mean_similarity(recognition)
+        if similarity > best_sim:
+            best_sim = similarity
+            best = (recognition, chars, boxes)
+    if best is None or best_sim < 0.84:
+        return None
+    recognition, chars, boxes = best
+    return recognition, chars, boxes
+
+
 def _drop_border_digit(recognition: dict, recognizer) -> dict | None:
     """9 个字，开头是牌框切出来的一笔，后面紧跟省份和字母。
 
@@ -731,6 +773,30 @@ class PlatePipeline:
                     plate["recognition"] = recognition
                     plate["text"] = "".join(
                         c.get("label", "") for c in recognition["characters"])
+        # 字粘成 4 到 6 块时，整牌阈值切在牌面的深浅之间。
+        # 已经读对的 7 位、8 位不重切。新结果必须仍是 8 位民用牌。
+        if (4 <= seg["count"] <= 6 and plate.get("confidence", 0) >= 0.30
+                and color["color"] in ("green", "white")
+                and prefer_dark
+                and not getattr(det.get("_region"), "washed", False)):
+            separated = _separate_glued(plate.get("crop"), recognizer, True)
+            if separated is not None:
+                recognition, chars, boxes = separated
+                seg = {
+                    "count": 8,
+                    "status": "ok",
+                    "boxes": boxes,
+                    "chars": chars,
+                }
+                plate["segmentation"] = {
+                    "count": 8,
+                    "status": "ok",
+                    "boxes": [list(map(int, b)) for b in boxes],
+                    "message": "",
+                }
+                plate["chars"] = chars
+                plate["recognition"] = recognition
+                plate["text"] = recognition.get("text", "") or ""
         # 照白补回的牌少一个数字时，原来的局部阈值会把光晕收成第九笔。
         # 笔画略收紧后如果刚好是 8 位民用牌、而且只多出一个字母或数字，才换上。
         if (getattr(det.get("_region"), "washed", False) and seg["count"] == 7
