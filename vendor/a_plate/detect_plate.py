@@ -777,35 +777,60 @@ def _extend_washed_quad(gray: np.ndarray, quad: np.ndarray):
                     break
         return last
 
-    left = walk(x0, -1)
+    bright_left = walk(x0, -1)
+    # 省份的左半边有时已经不在白底上，亮度门会把它留在外面，剩下的半个字
+    # 会被认成另一个省。紧挨着的强笔画再收一小段，笔画一断就停。
+    # 这段如果把整牌糊成一块，就退回只按亮度补到的位置。
+    shadow_left = bright_left
+    extra_limit = max(4, int(0.12 * w))
+    extra = 0
+    stroke = max(thresh, 0.85 * level)
+    while extra < extra_limit and shadow_left - 1 >= 0 and edge[shadow_left - 1] >= stroke:
+        shadow_left -= 1
+        extra += 1
     right = walk(min(edge.size - 1, x1 - 1), 1)
-    new_w = right - left + 1
-    if new_w < w * 1.15 or new_w > w * 1.85:
-        return None
-    # 补宽之后框会变得过扁。只向下上各补一点，补到普通单行牌的比例为止。
-    # 高度按补全前的宽度算，避免后面收回左边时把字裁矮。
-    target_h = int(round(new_w / 3.8))
-    pad = max(0, (target_h - h) // 2)
-    pad = min(pad, int(0.40 * h))
-    top = max(0, y0 - pad)
-    bot = min(height, y1 + pad)
-    # 左边常常多跨进一条牌框，切字时会在省份前多读出一个字。只收回补出来的那一段。
-    trim = min(max(0, x0 - left), max(4, int(0.06 * new_w)))
-    left += trim
-    new_w = right - left + 1
-    new_h = bot - top
-    # 补完仍只有半截牌时不收。检测图长边是 1024，整牌大约 170×48 以上。
-    if new_w < 170 or new_h < 48 or not (2.6 <= new_w / new_h <= 4.6):
-        return None
-    crop = gray[top:bot, left:right + 1]
-    bands = _char_band_count(crop)
-    # 字峰必须仍是一整排。连通域太少说明笔画糊成一块，切出来也不是牌，不收。
-    if bands < max(12, old_bands) or bands > 16 or _cc_char_count(crop) < 5:
-        return None
-    return np.array(
-        [[left, top], [right, top], [right, bot - 1], [left, bot - 1]],
-        dtype=np.float32,
-    )
+
+    def finish(edge_left, fixed_trim):
+        grown = right - edge_left + 1
+        if grown < w * 1.15 or grown > w * 1.85:
+            return None
+        # 补宽之后框会变得过扁。只向下上各补一点，补到普通单行牌的比例为止。
+        # 高度按补全前的宽度算，避免后面收回左边时把字裁矮。
+        target_h = int(round(grown / 3.8))
+        pad = max(0, (target_h - h) // 2)
+        pad = min(pad, int(0.40 * h))
+        top = max(0, y0 - pad)
+        bot = min(height, y1 + pad)
+        span = max(0, x0 - edge_left)
+        cap = max(4, int(0.06 * grown))
+        if fixed_trim:
+            # 收不回半个省字时，退回原来的固定比例，避免整块被丢掉后放出旁边的误框。
+            quiet = min(span, cap)
+        else:
+            # 只跳过还没有竖直笔画的空白，避免把省份裁掉一半。
+            quiet = 0
+            while quiet < span and quiet < cap and edge[edge_left + quiet] < 0.85 * level:
+                quiet += 1
+        kept = edge_left + quiet
+        new_w = right - kept + 1
+        new_h = bot - top
+        if new_w < 170 or new_h < 48 or not (2.6 <= new_w / max(new_h, 1) <= 4.6):
+            return None
+        crop = gray[top:bot, kept:right + 1]
+        bands = _char_band_count(crop)
+        if bands < max(12, old_bands) or bands > 16 or _cc_char_count(crop) < 5:
+            return None
+        return np.array(
+            [[kept, top], [right, top], [right, bot - 1], [kept, bot - 1]],
+            dtype=np.float32,
+        )
+
+    quad = finish(shadow_left, False)
+    if quad is None and shadow_left != bright_left:
+        quad = finish(bright_left, False)
+    if quad is None:
+        quad = finish(bright_left, True)
+    return quad
 
 
 def _extend_short_green(image_bgr: np.ndarray, region):

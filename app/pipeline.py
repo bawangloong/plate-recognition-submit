@@ -51,23 +51,26 @@ def _civilian_eight(text: str) -> bool:
 
 
 def _drop_border_digit(recognition: dict, recognizer) -> dict | None:
-    """9 个字、开头是一个没把握的数字，后面紧跟省份和字母。
+    """9 个字，开头是牌框切出来的一笔，后面紧跟省份和字母。
 
-    这个数字和汉字几乎一样分，是牌框被切成了一笔。拿掉它，剩下的 8 位
-    再按民用牌把第三位上分差很小的 0 改回 D 或 F。
+    这一笔和另一个字几乎一样分：可能是数字，也可能是半个汉字。
+    拿掉它，剩下的 8 位再按民用牌把第三位上分差很小的 0 改回 D 或 F。
     """
     characters = list(recognition.get("characters") or [])
     if len(characters) != 9:
         return None
     lead = characters[0]
     label = lead.get("label") or ""
-    if not (label.isascii() and label.isdigit()):
-        return None
     margin = lead.get("margin")
     if margin is None or margin >= 0.03:
         return None
     runner = (lead.get("candidates") or [None, None])
-    if len(runner) < 2 or not runner[1] or (runner[1].get("label") or "").isascii():
+    if len(runner) < 2 or not runner[1]:
+        return None
+    runner_label = runner[1].get("label") or ""
+    digit_vs_hanzi = label.isascii() and label.isdigit() and not runner_label.isascii()
+    hanzi_vs_stroke = (not label.isascii()) and runner_label.isascii()
+    if not (digit_vs_hanzi or hanzi_vs_stroke):
         return None
     rest = [item.get("label") or "" for item in characters[1:]]
     if not (len(rest) == 8 and not rest[0].isascii()
@@ -78,6 +81,48 @@ def _drop_border_digit(recognition: dict, recognizer) -> dict | None:
     updated["characters"] = kept
     updated["text"] = "".join(item.get("label", "") for item in kept)
     updated["character_count"] = 8
+    updated["layout"] = "standard"
+    return updated
+
+
+def _drop_rare_serial(recognition: dict, recognizer, glyphs) -> dict | None:
+    """普通绿牌的序号只有字母和数字。
+
+    半个省字或粘在一起的笔画常被认成藏、警这类少见字。序号位改回字母或数字，
+    省份仍留在第一位。
+    """
+    characters = [dict(item) for item in (recognition.get("characters") or [])]
+    if len(characters) < 2:
+        return None
+    from vendor.c_char.labels import DIGITS, LETTERS
+    changed = False
+    for index, item in enumerate(characters):
+        if index == 0 or index >= len(glyphs):
+            continue
+        label = item.get("label") or ""
+        if index == 1:
+            if label.isascii() and label.isalpha():
+                continue
+            allowed = LETTERS
+        else:
+            if label.isascii():
+                continue
+            allowed = DIGITS + LETTERS
+        replacement = recognizer._read(
+            [glyphs[index]], lambda _pos, allowed=allowed: allowed, 3)
+        if not replacement or not (replacement[0].get("label") or ""):
+            continue
+        replacement[0]["position"] = index
+        characters[index] = replacement[0]
+        changed = True
+    if not changed:
+        return None
+    if len(characters) == 8:
+        characters = recognizer._fill_energy_letter(characters)
+    updated = dict(recognition)
+    updated["characters"] = characters
+    updated["text"] = "".join(item.get("label", "") for item in characters)
+    updated["character_count"] = len(characters)
     updated["layout"] = "standard"
     return updated
 
@@ -525,6 +570,15 @@ class PlatePipeline:
             if plate["segmentation"].get("status") == "count_abnormal":
                 plate["segmentation"]["status"] = "ok"
                 plate["segmentation"]["message"] = ""
+
+        color_name = (plate.get("color") or {}).get("color")
+        washed = getattr(det.get("_region"), "washed", False)
+        if color_name == "green" or washed:
+            rare = _drop_rare_serial(
+                plate["recognition"], recognizer, plate.get("chars") or [])
+            if rare is not None:
+                plate["recognition"] = rare
+                plate["text"] = rare.get("text", "") or ""
 
         sims = [c.get("similarity") for c in plate["recognition"].get("characters", [])
                 if c.get("similarity") is not None]
