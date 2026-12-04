@@ -251,6 +251,64 @@ def _tighten_wide_by_chars(gray: np.ndarray, quad: np.ndarray):
     return order_quad(pts[:, :2] / pts[:, 2:3])
 
 
+def _find_plate_window(gray: np.ndarray, green_mask: np.ndarray, quad: np.ndarray):
+    """绿牌和车身粘在一起时，整块的连通域数是 0。
+
+    只在这块里面找。窗必须有车牌的大小和一串字峰，绿底也要实。
+    找不到就仍然丢掉这块，不把车身收成车牌。
+    """
+    height, width = gray.shape[:2]
+    xs, ys = quad[:, 0], quad[:, 1]
+    pad_y = int(0.22 * max(1.0, ys.max() - ys.min()))
+    pad_x = int(0.08 * max(1.0, xs.max() - xs.min()))
+    x0 = max(0, int(np.floor(xs.min())) - pad_x)
+    y0 = max(0, int(np.floor(ys.min())) - pad_y)
+    x1 = min(width, int(np.ceil(xs.max())) + pad_x)
+    y1 = min(height, int(np.ceil(ys.max())) + pad_y)
+    if x1 - x0 < 120 or y1 - y0 < 40:
+        return None
+    band = gray[y0:y1, x0:x1]
+    mask = green_mask[y0:y1, x0:x1]
+    crop_h, crop_w = band.shape
+    best_score, best = 0.0, None
+    heights = []
+    for scale in (0.28, 0.4, 0.55, 0.75, 0.95):
+        wh = int(crop_h * scale)
+        if wh >= 36:
+            heights.append(wh)
+    for wh in sorted(set(heights)):
+        for aspect in (2.8, 3.2, 3.6):
+            ww = int(wh * aspect)
+            if ww < 110 or ww > crop_w or wh > crop_h:
+                continue
+            step_x = max(8, ww // 8)
+            step_y = max(6, wh // 6)
+            for top in range(0, crop_h - wh + 1, step_y):
+                for left in range(0, crop_w - ww + 1, step_x):
+                    window = band[top:top + wh, left:left + ww]
+                    green = float(np.count_nonzero(mask[top:top + wh, left:left + ww])) / (ww * wh)
+                    if green < 0.45:
+                        continue
+                    bands = _char_band_count(window)
+                    if not (8 <= bands <= 16):
+                        continue
+                    count = _cc_char_count(window)
+                    if count < 3 and bands < 12:
+                        continue
+                    evidence = bands if count < 5 else (bands + count) / 2.0
+                    # 同样有字峰时，取更大的那块。小窗放大后也会凑出一串峰。
+                    score = math.exp(-((evidence - 11.0) / 3.5) ** 2) * green * ww * wh
+                    if score > best_score:
+                        best_score = score
+                        best = (left, top, ww, wh)
+    if best is None:
+        return None
+    left, top, ww, wh = best
+    ax, ay = x0 + left, y0 + top
+    return np.array([[ax, ay], [ax + ww - 1, ay],
+                     [ax + ww - 1, ay + wh - 1], [ax, ay + wh - 1]], dtype=np.float32)
+
+
 def _ring_color(masks: dict, quad: np.ndarray) -> str:
     """用候选框外环（牌面底色所在）判定底色线索，避免白色字符干扰。"""
     best, best_r = "unknown", 0.2
@@ -498,9 +556,36 @@ def detect_plates(image_bgr: np.ndarray, verbose: bool = False) -> list:
             and 2.8 <= ratio <= 4.4
             and 8 <= bands <= 16
         )
+        from_window = False
         if cc < 3 and not merged_green:
-            log(f"{tag} 拒绝:连通域字符{cc}<3 (hint={hint})")
-            continue  # 字符结构不足：背景色块/广告牌大字/字符碎片
+            # 整块绿连着车身时字数是 0。只在块里再找一块真正有字的窗。
+            # 这种窗只用来补没有框的牌，不能换掉已经留下的框。
+            found = None
+            if hint == "green" and color_ratio >= 0.28 and w * h >= 120 * 40:
+                found = _find_plate_window(gray, masks["green"], quad)
+            if found is None:
+                log(f"{tag} 拒绝:连通域字符{cc}<3 (hint={hint})")
+                continue
+            quad, w, h, angle = _quad_norm(found)
+            ratio = w / max(h, 1.0)
+            if not (RATIO_RANGE[0] <= ratio <= RATIO_RANGE[1]):
+                log(f"{tag} 拒绝:窗内长宽比{ratio:.2f}")
+                continue
+            if w / scale < MIN_PLATE_W or h / scale < MIN_PLATE_H:
+                continue
+            color_ratio = _mask_ratio_in_quad(masks["green"], quad)
+            if color_ratio < 0.45:
+                log(f"{tag} 拒绝:窗内绿底{color_ratio:.2f}")
+                continue
+            hint = "green"
+            crop = _rot_crop(gray, quad, 160, 50)
+            cc = _cc_char_count(crop)
+            bands = _char_band_count(crop)
+            # 车身广告和电话号码也能凑出几个峰。至少要有 5 个像字的连通域。
+            if cc < 5 or not (8 <= bands <= 16) or not _char_layout_ok(crop):
+                log(f"{tag} 拒绝:窗内字符 cc={cc} bands={bands}")
+                continue
+            from_window = True
         if hint == "white" and cc < 5:
             log(f"{tag} 拒绝:白牌字符{cc}<5 (hint={hint})")
             continue  # 白牌须有清晰多字符，排除白色背景弱纹理
@@ -557,10 +642,12 @@ def detect_plates(image_bgr: np.ndarray, verbose: bool = False) -> list:
             continue
         # 连笔放行的框只用来补漏检，后面不替换已经留下的框。
         stored_cc = max(cc, 7) if merged_green else cc
+        # 从大块绿里挖出来的窗只补漏检，重叠时不能换掉已经留下的框。
+        rescued = merged_green or from_window
         results.append((PlateRegion(bbox=(x, y, bw, bh),
                                     quad=quad0.tolist(),
                                     angle=angle, score=score, color_hint=hint),
-                        channel, stored_cc, merged_green))
+                        channel, stored_cc, rescued))
 
     # NMS 去重 + 双向包含关系去重（碎片框可能得分更高先入列）
     # 重叠时优先保留颜色通道的几何（底色掩码给出整牌边界，边缘通道常只覆盖字符区）
