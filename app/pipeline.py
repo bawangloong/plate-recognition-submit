@@ -439,6 +439,51 @@ def _fill_faint_gap(recognition, recognizer, boxes, chars, crop_bgr):
     return rec, new_chars, new_boxes
 
 
+def _close_energy_stroke(recognition, recognizer, chars):
+    """8 位民用牌的第三位不是 D 或 F，竖画断了一小截。
+
+    只把这一笔合上再认。D 或 F 必须自己排到第一，而且比现在这个字更像，才换。
+    不靠放宽 0.05 把第二名扶上去。
+    """
+    characters = [dict(item) for item in (recognition.get("characters") or [])]
+    if len(characters) != 8 or len(chars) < 3:
+        return None
+    text = "".join(item.get("label") or "" for item in characters)
+    if not _civilian_eight(text):
+        return None
+    slot = characters[2]
+    if slot.get("label") in ("D", "F"):
+        return None
+    current = slot.get("similarity")
+    if current is None:
+        return None
+    from vendor.b_plate.segment_chars import _norm_char, morph
+    ink = np.asarray(chars[2]) > 127
+    try:
+        read = recognizer.recognize_char(_norm_char(morph(ink, 3, "close")), None, top_k=3)
+    except Exception:
+        LOG.debug("合上第三位笔画失败", exc_info=True)
+        return None
+    label = read.get("label")
+    similarity = read.get("similarity")
+    if label not in ("D", "F") or similarity is None or similarity <= current:
+        return None
+    slot["label"] = label
+    slot["similarity"] = similarity
+    slot["margin"] = read.get("margin")
+    slot["candidates"] = read.get("candidates") or []
+    slot["status"] = "needs_review"
+    characters[2] = slot
+    new_text = "".join(item.get("label") or "" for item in characters)
+    if not _civilian_eight(new_text):
+        return None
+    updated = dict(recognition)
+    updated["characters"] = characters
+    updated["text"] = new_text
+    updated["character_count"] = 8
+    return updated
+
+
 def _drop_glare_fragment(recognition: dict, recognizer, boxes, norm) -> dict | None:
     """9 个字，最左边是一块没有墨迹的红光，后面才是省份。
 
@@ -1235,6 +1280,11 @@ class PlatePipeline:
                 plate["recognition"] = rare
                 plate["text"] = rare.get("text", "") or ""
 
+        closed = _close_energy_stroke(
+            plate["recognition"], recognizer, plate.get("chars") or [])
+        if closed is not None:
+            plate["recognition"] = closed
+            plate["text"] = closed.get("text", "") or ""
         for item in plate["recognition"].get("characters") or []:
             item.pop("from_zero_alt", None)
             item.pop("zero_alt", None)
