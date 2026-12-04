@@ -613,7 +613,7 @@ def detect_plates(image_bgr: np.ndarray, verbose: bool = False) -> list:
 
 
 def _extend_short_green(image_bgr: np.ndarray, region):
-    """边缘轮廓常常只盖住绿牌右侧的数字。底色还在向左延续时，把框补回整牌。
+    """边缘轮廓常常只盖住绿牌右侧的数字。笔画还在左右延续时，把框补回整牌。
 
     只处理接近水平、长宽比偏短的绿牌。已经够宽的框、倾斜的框不动。
     """
@@ -622,22 +622,32 @@ def _extend_short_green(image_bgr: np.ndarray, region):
     x, y, w, h = region.bbox
     if h < 16 or w / max(h, 1) >= 3.15:
         return region
-    hsv = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2HSV)
-    low, high = COLOR_RANGES["green"][0]
-    mask = cv2.inRange(hsv, np.array(low), np.array(high))
-    y0, y1 = max(0, y), min(mask.shape[0], y + h)
-    if y1 - y0 < 8:
+    gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
+    y0, y1 = max(0, y), min(gray.shape[0], y + h)
+    if y1 - y0 < 8 or x < 0 or x + w > gray.shape[1]:
         return region
-    col = (mask[y0:y1] > 0).mean(axis=0)
-    gap_limit = max(8, int(0.18 * h))
+    band = gray[y0:y1]
+    edge = np.abs(cv2.Sobel(band, cv2.CV_32F, 1, 0, ksize=3)).mean(axis=0)
+    edge = np.convolve(edge, np.ones(7) / 7, mode="same")
+    inside = edge[x:x + w]
+    if inside.size < 8:
+        return region
+    level = float(np.percentile(inside, 35))
+    if level < 1.0:
+        return region
+    thresh = 0.40 * level
+    gap_limit = max(6, int(0.10 * w))
+    max_add = int(0.75 * w)
 
     def walk(start, step):
         last = start
         gap = 0
+        added = 0
         i = start
-        while 0 <= i + step < col.size:
+        while added < max_add and 0 <= i + step < edge.size:
             i += step
-            if col[i] > 0.35:
+            added += 1
+            if edge[i] >= thresh:
                 last = i
                 gap = 0
             else:
@@ -646,19 +656,24 @@ def _extend_short_green(image_bgr: np.ndarray, region):
                     break
         return last
 
+    # 框里几乎没有字峰时，边缘会顺着车身走出去。这种框不补。
+    old_bands = _char_band_count(gray[y0:y1, x:x + w])
+    if old_bands < 6:
+        return region
     left = walk(x, -1)
-    right = walk(min(col.size - 1, x + w - 1), 1)
+    right = walk(min(edge.size - 1, x + w - 1), 1)
     new_w = right - left + 1
     if new_w < w * 1.12 or new_w > w * 1.85:
         return region
     ratio = new_w / h
     if not (2.6 <= ratio <= 4.6):
         return region
-    # 加长之后字峰没有变多，说明多出来的是车身绿色，不是被切掉的字。
-    gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
-    old_bands = _char_band_count(gray[y0:y1, x:x + w])
+    # 补上的一段要还有字。字峰掉了 3 个以上就是补进了车身。
+    # 框已经不短时，字峰一个都不增加也不补：那是沿车身边沿往外走。
     new_bands = _char_band_count(gray[y0:y1, left:right + 1])
-    if new_bands < old_bands + 2:
+    if new_bands + 2 < old_bands:
+        return region
+    if new_bands <= old_bands and w / h >= 2.2:
         return region
     region.bbox = (int(left), int(y), int(new_w), int(h))
     region.quad = [[float(left), float(y)], [float(right), float(y)],

@@ -41,7 +41,13 @@ def to_gray(img, lift_red=False):
 def otsu_threshold(gray):
     """Otsu 自适应阈值，返回阈值 t（前景=gray>t 或 gray<=t，由调用方决定极性）"""
     hist = np.bincount(gray.ravel(), minlength=256).astype(np.float64)
+    return _otsu_from_hist(hist)
+
+
+def _otsu_from_hist(hist):
     total = hist.sum()
+    if total <= 0:
+        return 0
     sum_all = np.dot(np.arange(256), hist)
     w_b = np.cumsum(hist)
     sum_b = np.cumsum(hist * np.arange(256))
@@ -54,7 +60,7 @@ def otsu_threshold(gray):
     return int(np.argmax(var))
 
 
-def binarize(gray, prefer_dark_text=None):
+def binarize(gray, prefer_dark_text=None, inside_plate=False):
     """
     二值化并自动确定极性。
     prefer_dark_text: True=字符是深色；False=字符是浅色；None=按前景像素占比自动判断。
@@ -63,6 +69,15 @@ def binarize(gray, prefer_dark_text=None):
     t = otsu_threshold(gray)
     dark = gray <= t                 # 深色像素
     ratio_dark = dark.mean()
+    # 白框比绿牌亮很多时，第一次 Otsu 切在框和牌面之间，整块牌都变成前景。
+    # 只在已经知道是深色字时，再在牌面内部切一刀，把笔画和绿底分开。
+    if inside_plate and prefer_dark_text and ratio_dark > MAX_FG_RATIO:
+        hist = np.bincount(gray.ravel(), minlength=256).astype(np.float64)
+        hist[t + 1:] = 0
+        t2 = _otsu_from_hist(hist)
+        strokes = gray <= t2
+        if MIN_FG_RATIO <= float(strokes.mean()) <= MAX_FG_RATIO:
+            return strokes, True
 
     if prefer_dark_text is None:
         prefer_dark_text = ratio_dark <= MAX_FG_RATIO
@@ -550,6 +565,42 @@ def _local_binarize(gray):
     return binary > 0, True
 
 
+def _cut_chars(bw, min_char_width_ratio):
+    """从一张字符为真的二值图切出字符框。返回框和补回贴框笔画之后的图。"""
+    # 贴在外框上的字会跟着整圈边框被删掉。先记下框里那个字，清框之后只补进字与字之间的空档。
+    # 先去掉外框再闭运算。先闭运算会把字和外框粘成一块，随后整块被当成边框删掉。
+    raw = bw
+    stuck = _glyphs_on_frame(raw)
+    bw = _clean(bw)
+    bw = morph(bw, 3, "close")
+    projected = _boxes_from_projection(bw, min_char_width_ratio)
+    components = _boxes_from_components(bw)
+    # 投影把倾斜但没有粘连的字并成几大块时，连通域反而一格一字。
+    boxes = projected
+    if 5 <= len(components) <= 10 and len(components) >= len(projected) + 2:
+        boxes = components
+    cut = _two_row_cut(bw)
+    if cut is not None:
+        top_bw, bottom_bw = bw[:cut], bw[cut:]
+        top = _boxes_from_projection(
+            top_bw, min_char_width_ratio, _row_target_width(top_bw, hanzi=True))
+        bottom = [(x, y + cut, w, h) for x, y, w, h in _boxes_from_projection(
+            bottom_bw, min_char_width_ratio, _row_target_width(bottom_bw, hanzi=False))]
+        two_row = top + bottom
+        # 上排按自己的字宽切开之后，块数可以比整牌七等分少。两排都有字就用这个切法。
+        if len(top) >= 1 and len(bottom) >= 3 and 4 <= len(two_row) <= 8:
+            boxes = two_row
+    boxes = _tighten_single_row(boxes)
+    boxes, restored = _fill_frame_gaps(boxes, stuck)
+    for x, y, ww, hh in restored:
+        bw[y:y + hh, x:x + ww] |= raw[y:y + hh, x:x + ww]
+    boxes = _drop_stubs(boxes)
+    boxes = _merge_broken_glyphs(boxes)
+    boxes = _merge_short_row(boxes)
+    boxes = _reading_order(boxes)
+    return boxes, bw
+
+
 def segment_plate(img, assume_bgr=False, prefer_dark_text=None, debug=False,
                   min_char_width_ratio=0.25, lift_red=False, threshold="otsu"):
     """
@@ -586,38 +637,14 @@ def segment_plate(img, assume_bgr=False, prefer_dark_text=None, debug=False,
         bw, polarity = _local_binarize(gray)
     else:
         bw, polarity = binarize(gray, prefer_dark_text)
-    # 贴在外框上的字会跟着整圈边框被删掉。先记下框里那个字，清框之后只补进字与字之间的空档。
-    raw = bw
-    stuck = _glyphs_on_frame(raw)
-    # 先去掉外框再闭运算。先闭运算会把字和外框粘成一块，随后整块被当成边框删掉。
-    bw = _clean(bw)
-    bw = morph(bw, 3, "close")
-
-    projected = _boxes_from_projection(bw, min_char_width_ratio)
-    components = _boxes_from_components(bw)
-    # 投影把倾斜但没有粘连的字并成几大块时，连通域反而一格一字。
-    boxes = projected
-    if 5 <= len(components) <= 10 and len(components) >= len(projected) + 2:
-        boxes = components
-    cut = _two_row_cut(bw)
-    if cut is not None:
-        top_bw, bottom_bw = bw[:cut], bw[cut:]
-        top = _boxes_from_projection(
-            top_bw, min_char_width_ratio, _row_target_width(top_bw, hanzi=True))
-        bottom = [(x, y + cut, w, h) for x, y, w, h in _boxes_from_projection(
-            bottom_bw, min_char_width_ratio, _row_target_width(bottom_bw, hanzi=False))]
-        two_row = top + bottom
-        # 上排按自己的字宽切开之后，块数可以比整牌七等分少。两排都有字就用这个切法。
-        if len(top) >= 1 and len(bottom) >= 3 and 4 <= len(two_row) <= 8:
-            boxes = two_row
-    boxes = _tighten_single_row(boxes)
-    boxes, restored = _fill_frame_gaps(boxes, stuck)
-    for x, y, ww, hh in restored:
-        bw[y:y + hh, x:x + ww] |= raw[y:y + hh, x:x + ww]
-    boxes = _drop_stubs(boxes)
-    boxes = _merge_broken_glyphs(boxes)
-    boxes = _merge_short_row(boxes)
-    boxes = _reading_order(boxes)
+    boxes, bw = _cut_chars(bw, min_char_width_ratio)
+    # 整牌只剩几块时，第一次阈值多半切在白框和绿底之间。牌面内部再切一刀，
+    # 只有刚好得到 8 个字才换上。7 个字留给后面的局部阈值去补，避免盖掉本来能补对的牌。
+    if (threshold == "otsu" and prefer_dark_text and len(boxes) <= 4):
+        alt_bw, _ = binarize(gray, True, inside_plate=True)
+        alt_boxes, alt_cut = _cut_chars(alt_bw, min_char_width_ratio)
+        if len(alt_boxes) == 8:
+            boxes, bw = alt_boxes, alt_cut
 
     chars = []
     for (x, y, ww, hh) in boxes:
