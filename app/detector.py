@@ -411,6 +411,11 @@ class ABackend:
     def rectify(self, bgr: np.ndarray, detection: dict) -> np.ndarray | None:
         func = getattr(self.rectify_plate, "rectify_plate", None)
         region = detection.get("_region")
+        # 模糊绿牌的外框盖住整牌，笔画在更紧的小窗里。切字用小窗，框仍是整牌。
+        if region is not None and getattr(region, "read_quad", None) is not None:
+            warped = rectify_from_quad(bgr, np.asarray(region.read_quad, dtype=np.float32))
+            if isinstance(warped, np.ndarray) and warped.size:
+                return warped
         # 照白后补回来的框，原生高度只有几十像素，底边阴影会把字粘成一块，
         # 半个省字和粘住的两个数字会被认成藏这类少见字。拉到和普通牌一样的宽度再切。
         if region is not None and getattr(region, "washed", False):

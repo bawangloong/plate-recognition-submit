@@ -575,6 +575,11 @@ def detect_plates(image_bgr: np.ndarray, verbose: bool = False) -> list:
             and 8 <= bands <= 16
         )
         from_window = False
+        blurred = False
+        parent_quad = quad.copy()
+        parent_ratio = ratio
+        parent_color = color_ratio
+        emit_parent = None
         if cc < 3 and not merged_green and not washed:
             # 整块绿连着车身时字数是 0。只在块里再找一块真正有字的窗。
             # 这种窗只用来补没有框的牌，不能换掉已经留下的框。
@@ -599,10 +604,22 @@ def detect_plates(image_bgr: np.ndarray, verbose: bool = False) -> list:
             crop = _rot_crop(gray, quad, 160, 50)
             cc = _cc_char_count(crop)
             bands = _char_band_count(crop)
-            # 车身广告和电话号码也能凑出几个峰。至少要有 5 个像字的连通域。
-            if cc < 5 or not (8 <= bands <= 16) or not _char_layout_ok(crop):
+            # 车身广告和电话号码也能凑出几个峰。字峰稀时仍要 5 个连通域。
+            # 模糊绿牌的笔画会粘成一块，连通域掉到 5 以下，字峰却还排满整行。
+            # 窗只用来确认这块绿牌里有一行字。框用外层整牌，不用窗切出来的一小段。
+            # 外层不像一块牌时不收。这种框只在整张图没有任何框时补一块。
+            if not (8 <= bands <= 16) or not _char_layout_ok(crop):
                 log(f"{tag} 拒绝:窗内字符 cc={cc} bands={bands}")
                 continue
+            if cc < 5 and bands < 9:
+                log(f"{tag} 拒绝:窗内字符 cc={cc} bands={bands}")
+                continue
+            if cc < 5:
+                if not (2.4 <= parent_ratio <= RATIO_RANGE[1] and parent_color >= 0.55):
+                    log(f"{tag} 拒绝:模糊父框 ratio={parent_ratio:.2f} color={parent_color:.2f}")
+                    continue
+                blurred = True
+                emit_parent = parent_quad
             from_window = True
         if hint == "white" and cc < 5 and not washed:
             log(f"{tag} 拒绝:白牌字符{cc}<5 (hint={hint})")
@@ -644,8 +661,19 @@ def detect_plates(image_bgr: np.ndarray, verbose: bool = False) -> list:
         if score < SCORE_THRESH:
             log(f"{tag} 拒绝:得分{score:.2f} (bands={bands},hint={hint})")
             continue
+        # 模糊补漏的字证据更弱，分数贴着 0.45 的多半是车尾和贴纸。
+        # 真牌这一路的分数都更高，门槛只加在这一路上。
+        if blurred and score < 0.56:
+            log(f"{tag} 拒绝:模糊得分{score:.2f}")
+            continue
         log(f"{tag} 接受:得分{score:.2f} bands={bands} hint={hint} ratio={ratio:.2f}")
 
+        # 模糊绿牌的字峰是在小窗里数的。外层整牌拿来定位，小窗拿来切字。
+        read_quad = None
+        if emit_parent is not None:
+            read_quad = quad.copy()
+            quad, w, h, angle = _quad_norm(emit_parent)
+            ratio = w / max(h, 1.0)
         # 换算回原图坐标
         quad0 = quad / scale
         x, y = quad0[:, 0].min(), quad0[:, 1].min()
@@ -667,14 +695,21 @@ def detect_plates(image_bgr: np.ndarray, verbose: bool = False) -> list:
                              angle=angle, score=score, color_hint=hint)
         if washed:
             region.washed = True
+        if blurred:
+            region.lonely = True
+        if read_quad is not None:
+            region.read_quad = (read_quad / scale).tolist()
         results.append((region, channel, stored_cc, rescued))
 
     # NMS 去重 + 双向包含关系去重（碎片框可能得分更高先入列）
     # 重叠时优先保留颜色通道的几何（底色掩码给出整牌边界，边缘通道常只覆盖字符区）
-    results.sort(key=lambda t: (t[3], -t[0].score))
+    # 模糊补漏的窗排在最后，图里已经有框就丢掉，避免再添一块误框。
+    results.sort(key=lambda t: (getattr(t[0], "lonely", False), t[3], -t[0].score))
     kept = []
     for r, rch, rcc, rescued in results:
         dup = False
+        if getattr(r, "lonely", False) and kept:
+            continue
         if rescued and any(_iou_quad_bbox(r.bbox, k.bbox) > NMS_IOU for k, _, _, _ in kept):
             continue
         for j, (k, kch, kcc, _) in enumerate(kept):
