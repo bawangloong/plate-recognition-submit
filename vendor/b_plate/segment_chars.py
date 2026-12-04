@@ -168,6 +168,79 @@ def _normalize_size(img):
     return np.array(pil.resize((nw, STD_H), Image.LANCZOS))
 
 
+def _glyphs_on_frame(bw):
+    """外框连通域里，贴在框线上的那个字。先拆掉框线，再按笔画列收紧，丢掉拖出来的细尾巴。"""
+    height, width = bw.shape
+    labels, count = connected_components(bw)
+    found = []
+    for cid, x, y, ww, hh, area in component_boxes(labels, count):
+        if not (ww > 0.45 * width and hh > 0.55 * height):
+            continue
+        comp = (labels == cid).copy()
+        for row, fill in enumerate(comp.sum(axis=1)):
+            if fill > 0.18 * width:
+                comp[row, :] = False
+        inner_labels, inner_count = connected_components(comp)
+        for _, ix, iy, iww, ihh, iarea in component_boxes(inner_labels, inner_count):
+            if ihh < 0.45 * height or iarea < 0.004 * height * width:
+                continue
+            piece = comp[iy:iy + ihh, ix:ix + iww]
+            ink = np.flatnonzero(piece.sum(axis=0) > 0.18 * ihh)
+            if len(ink) < 3:
+                continue
+            ix = int(ix + ink[0])
+            iww = int(ink[-1] - ink[0] + 1)
+            if iww < 0.035 * width or iww > 0.22 * width:
+                continue
+            found.append((ix, int(iy), iww, int(ihh)))
+    return found
+
+
+def _fill_frame_gaps(boxes, extras):
+    """只在同一行两字之间的大空档里补回贴框的字，不在行首行尾另加碎块。"""
+    if not boxes or not extras:
+        return boxes, []
+    placed = []
+    kept = list(boxes)
+    for row in _row_groups(boxes):
+        ordered = sorted(row, key=lambda item: item[0])
+        if len(ordered) < 2:
+            continue
+        widths = sorted(item[2] for item in ordered)
+        heights = sorted(item[3] for item in ordered)
+        typical_w = widths[len(widths) // 2]
+        typical_h = heights[len(heights) // 2]
+        if typical_w < 4:
+            continue
+        for extra in extras:
+            ex, ey, ew, eh = extra
+            center = ex + ew / 2.0
+            if eh < 0.72 * typical_h or ew > 1.45 * typical_w:
+                continue
+            for left, right in zip(ordered, ordered[1:]):
+                gap_start = left[0] + left[2]
+                gap_end = right[0]
+                if gap_end - gap_start < 0.80 * typical_w:
+                    continue
+                if not (gap_start - 2 <= center <= gap_end + 2):
+                    continue
+                band_top = min(left[1], right[1])
+                band_bottom = max(left[1] + left[3], right[1] + right[3])
+                ny = max(ey, band_top - 1)
+                nb = min(ey + eh, band_bottom + 1)
+                nx = max(ex, gap_start)
+                nr = min(ex + ew, gap_end)
+                if nb - ny < 0.72 * typical_h or nr - nx < 0.45 * typical_w:
+                    continue
+                if nr - nx > 1.45 * typical_w:
+                    continue
+                placed.append((int(nx), int(ny), int(nr - nx), int(nb - ny)))
+                break
+    if not placed:
+        return boxes, []
+    return kept + placed, placed
+
+
 def _clean(bw):
     """去掉外框、铆钉和噪点。字本身可以贴着裁切边缘，不能因为贴边被整块删掉。"""
     h, w = bw.shape
@@ -466,8 +539,19 @@ def _tighten_single_row(boxes):
     return tightened or boxes
 
 
+def _local_binarize(gray):
+    """局部阈值。整牌一张 Otsu 会在反光处把细笔画抹掉，局部均值能留下这些笔画。"""
+    import cv2
+    image = gray.astype(np.uint8)
+    if int(image.max()) <= 1:
+        image = image * np.uint8(255)
+    binary = cv2.adaptiveThreshold(
+        image, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 45, 4)
+    return binary > 0, True
+
+
 def segment_plate(img, assume_bgr=False, prefer_dark_text=None, debug=False,
-                  min_char_width_ratio=0.25, lift_red=False):
+                  min_char_width_ratio=0.25, lift_red=False, threshold="otsu"):
     """
     分割单块车牌。
 
@@ -498,7 +582,13 @@ def segment_plate(img, assume_bgr=False, prefer_dark_text=None, debug=False,
     norm = _normalize_size(img)
     gray = to_gray(norm, lift_red=lift_red)
 
-    bw, polarity = binarize(gray, prefer_dark_text)
+    if threshold == "local":
+        bw, polarity = _local_binarize(gray)
+    else:
+        bw, polarity = binarize(gray, prefer_dark_text)
+    # 贴在外框上的字会跟着整圈边框被删掉。先记下框里那个字，清框之后只补进字与字之间的空档。
+    raw = bw
+    stuck = _glyphs_on_frame(raw)
     # 先去掉外框再闭运算。先闭运算会把字和外框粘成一块，随后整块被当成边框删掉。
     bw = _clean(bw)
     bw = morph(bw, 3, "close")
@@ -521,6 +611,9 @@ def segment_plate(img, assume_bgr=False, prefer_dark_text=None, debug=False,
         if len(top) >= 1 and len(bottom) >= 3 and 4 <= len(two_row) <= 8:
             boxes = two_row
     boxes = _tighten_single_row(boxes)
+    boxes, restored = _fill_frame_gaps(boxes, stuck)
+    for x, y, ww, hh in restored:
+        bw[y:y + hh, x:x + ww] |= raw[y:y + hh, x:x + ww]
     boxes = _drop_stubs(boxes)
     boxes = _merge_broken_glyphs(boxes)
     boxes = _merge_short_row(boxes)

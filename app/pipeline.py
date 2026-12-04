@@ -38,6 +38,22 @@ from .runtime import LIBRARY_PATH, UserError, elapsed_ms, read_image_bgr, setup_
 LOG = setup_logging()
 
 
+def _one_insertion(shorter: str, longer: str) -> bool:
+    """longer 比 shorter 只多一个字符，其余字符顺序不变。"""
+    if len(longer) != len(shorter) + 1:
+        return False
+    index = 0
+    skipped = False
+    for char in longer:
+        if index < len(shorter) and char == shorter[index]:
+            index += 1
+        elif not skipped:
+            skipped = True
+        else:
+            return False
+    return skipped and index == len(shorter)
+
+
 def _adds_glyphs(old_boxes, new_boxes) -> bool:
     """第二次去框只能补上缺的字。原来的字框都还在，总数不超过 8 个，才换用新结果。"""
     if not old_boxes or not new_boxes or len(new_boxes) <= len(old_boxes) or len(new_boxes) > 8:
@@ -353,6 +369,76 @@ class PlatePipeline:
 
         # 字数不是 7 或 8 只说明牌型不常见，不因此把整块牌丢掉。
         # 只有几乎对不上字符库、或者切出来的块太少时，才当成误检。
+        # 整牌 Otsu 会在反光处丢掉细笔画。不够 8 个字时，只有局部阈值刚好多出一个字才整牌换上。
+        # 已经是 8 个字时，只替换分差明显更大的字母或数字。
+        char_margins = [c.get("margin") for c in recognition.get("characters", [])
+                        if c.get("margin") is not None]
+        try_local = seg["count"] != 8 or (bool(char_margins) and min(char_margins) < 0.02)
+        if try_local:
+            try:
+                local_seg = segment_plate(
+                    crop, assume_bgr=True, prefer_dark_text=prefer_dark,
+                    debug=True, min_char_width_ratio=0.10, lift_red=lift_red,
+                    threshold="local")
+            except Exception:
+                LOG.debug("局部阈值分割失败", exc_info=True)
+                local_seg = None
+            local_rec = None
+            if local_seg is not None and local_seg["count"] in (7, 8):
+                try:
+                    local_rec = recognizer.recognize_chars(
+                        local_seg["chars"], layout="standard", top_k=3)
+                except Exception:
+                    LOG.debug("局部阈值识别失败", exc_info=True)
+            current_text = plate["text"]
+            local_text = local_rec.get("text", "") if local_rec is not None else ""
+            # 局部阈值多切出一个字，而且原来的字都还在，才整牌换上。
+            # 不能把本来读对的 7 位牌换成另一串 8 个字。
+            inserted_one = (
+                local_rec is not None
+                and seg["count"] in (6, 7)
+                and local_seg["count"] == 8
+                and _one_insertion(current_text, local_text)
+            )
+            if inserted_one:
+                seg = local_seg
+                recognition = local_rec
+                plate["segmentation"] = {
+                    "count": seg["count"],
+                    "status": seg["status"],
+                    "boxes": [list(map(int, b)) for b in seg["boxes"]],
+                    "message": "",
+                }
+                plate["chars"] = seg["chars"]
+                plate["recognition"] = recognition
+                plate["text"] = recognition.get("text", "") or ""
+            elif (local_rec is not None and seg["count"] == 8
+                  and local_seg["count"] == 8):
+                changed = False
+                for index, (current, other) in enumerate(
+                        zip(recognition["characters"], local_rec["characters"])):
+                    if current.get("label") == other.get("label"):
+                        continue
+                    # 只在字母和数字之间换。省字换成 1 或另一个省，局部阈值并没有更可信。
+                    if not (current.get("label", "").isascii() and other.get("label", "").isascii()):
+                        continue
+                    current_margin = current.get("margin") or 0
+                    other_margin = other.get("margin") or 0
+                    current_sim = current.get("similarity") or 0
+                    other_sim = other.get("similarity") or 0
+                    if other_margin > current_margin + 0.01 and other_sim >= current_sim - 0.03:
+                        recognition["characters"][index] = other
+                        plate["chars"][index] = local_seg["chars"][index]
+                        changed = True
+                if changed:
+                    plate["recognition"] = recognition
+                    plate["text"] = "".join(
+                        c.get("label", "") for c in recognition["characters"])
+        sims = [c.get("similarity") for c in plate["recognition"].get("characters", [])
+                if c.get("similarity") is not None]
+        if sims:
+            plate["confidence"] = round(float(np.mean(sims)), 3)
+
         text = plate["text"].replace("?", "")
         accepted = bool(text) and plate["confidence"] >= 0.30 and seg["count"] >= 4
         plate["_accepted"] = accepted
