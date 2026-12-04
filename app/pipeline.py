@@ -50,6 +50,38 @@ def _civilian_eight(text: str) -> bool:
             and text[1].isascii() and text[1].isalpha())
 
 
+def _drop_border_digit(recognition: dict, recognizer) -> dict | None:
+    """9 个字、开头是一个没把握的数字，后面紧跟省份和字母。
+
+    这个数字和汉字几乎一样分，是牌框被切成了一笔。拿掉它，剩下的 8 位
+    再按民用牌把第三位上分差很小的 0 改回 D 或 F。
+    """
+    characters = list(recognition.get("characters") or [])
+    if len(characters) != 9:
+        return None
+    lead = characters[0]
+    label = lead.get("label") or ""
+    if not (label.isascii() and label.isdigit()):
+        return None
+    margin = lead.get("margin")
+    if margin is None or margin >= 0.03:
+        return None
+    runner = (lead.get("candidates") or [None, None])
+    if len(runner) < 2 or not runner[1] or (runner[1].get("label") or "").isascii():
+        return None
+    rest = [item.get("label") or "" for item in characters[1:]]
+    if not (len(rest) == 8 and not rest[0].isascii()
+            and rest[1].isascii() and rest[1].isalpha()):
+        return None
+    kept = recognizer._fill_energy_letter(characters[1:])
+    updated = dict(recognition)
+    updated["characters"] = kept
+    updated["text"] = "".join(item.get("label", "") for item in kept)
+    updated["character_count"] = 8
+    updated["layout"] = "standard"
+    return updated
+
+
 def _washed_read_ok(text: str) -> bool:
     """反光补回来的框，读数要像一块牌：7 到 9 个字，前两位里有汉字。
 
@@ -479,6 +511,21 @@ class PlatePipeline:
                     plate["recognition"] = recognition
                     plate["text"] = "".join(
                         c.get("label", "") for c in recognition["characters"])
+        trimmed = _drop_border_digit(plate["recognition"], recognizer)
+        if trimmed is not None:
+            plate["recognition"] = trimmed
+            plate["text"] = trimmed.get("text", "") or ""
+            if plate.get("chars"):
+                plate["chars"] = plate["chars"][1:]
+            seg["count"] = 8
+            plate["segmentation"]["count"] = 8
+            boxes = plate["segmentation"].get("boxes") or []
+            if len(boxes) == 9:
+                plate["segmentation"]["boxes"] = boxes[1:]
+            if plate["segmentation"].get("status") == "count_abnormal":
+                plate["segmentation"]["status"] = "ok"
+                plate["segmentation"]["message"] = ""
+
         sims = [c.get("similarity") for c in plate["recognition"].get("characters", [])
                 if c.get("similarity") is not None]
         if sims:
