@@ -85,6 +85,43 @@ def _drop_border_digit(recognition: dict, recognizer) -> dict | None:
     return updated
 
 
+def _drop_border_scrap(recognition: dict, recognizer, boxes) -> dict | None:
+    """9 个字，最左边下沿是半截牌框，后面才是省份。
+
+    这半截把省份挤到第二位，序号规则会把省份改成字母。半截明显矮于
+    字行、而且落在字行下面时才拿掉。省份留在第一位，剩下的按 8 位民用牌处理。
+    """
+    characters = [dict(item) for item in (recognition.get("characters") or [])]
+    if len(characters) != 9 or len(boxes) != 9:
+        return None
+    from vendor.c_char.labels import PROVINCES
+    lead = characters[0].get("label") or ""
+    province = characters[1].get("label") or ""
+    if not (lead.isascii() and lead.isalpha() and province in PROVINCES):
+        return None
+    heights = [int(box[3]) for box in boxes]
+    tops = [int(box[1]) for box in boxes]
+    rest_h = sorted(heights[1:])
+    rest_y = sorted(tops[1:])
+    typical = rest_h[len(rest_h) // 2]
+    row_top = rest_y[len(rest_y) // 2]
+    if typical <= 0 or int(boxes[0][0]) > 4:
+        return None
+    # 半截不到正常字高的四分之三，并且整段落在字行下面，才是牌框而不是字。
+    if heights[0] >= 0.75 * typical or tops[0] < row_top + 0.30 * typical:
+        return None
+    serial = characters[2].get("label") or ""
+    if not (serial.isascii() and serial.isalpha()):
+        return None
+    kept = recognizer._fill_energy_letter(characters[1:])
+    updated = dict(recognition)
+    updated["characters"] = kept
+    updated["text"] = "".join(item.get("label", "") for item in kept)
+    updated["character_count"] = 8
+    updated["layout"] = "standard"
+    return updated
+
+
 def _drop_rare_serial(recognition: dict, recognizer, glyphs) -> dict | None:
     """普通绿牌的序号只有字母和数字。
 
@@ -675,6 +712,24 @@ class PlatePipeline:
             if plate["segmentation"].get("status") == "count_abnormal":
                 plate["segmentation"]["status"] = "ok"
                 plate["segmentation"]["message"] = ""
+        elif getattr(det.get("_region"), "washed", False):
+            # 照白补回来的牌，省份还在，只是被左边半截挤到了第二位。
+            scrap = _drop_border_scrap(
+                plate["recognition"], recognizer,
+                plate["segmentation"].get("boxes") or [])
+            if scrap is not None:
+                plate["recognition"] = scrap
+                plate["text"] = scrap.get("text", "") or ""
+                if plate.get("chars"):
+                    plate["chars"] = plate["chars"][1:]
+                seg["count"] = 8
+                plate["segmentation"]["count"] = 8
+                boxes = plate["segmentation"].get("boxes") or []
+                if len(boxes) == 9:
+                    plate["segmentation"]["boxes"] = boxes[1:]
+                if plate["segmentation"].get("status") == "count_abnormal":
+                    plate["segmentation"]["status"] = "ok"
+                    plate["segmentation"]["message"] = ""
 
         color_name = (plate.get("color") or {}).get("color")
         washed = getattr(det.get("_region"), "washed", False)
