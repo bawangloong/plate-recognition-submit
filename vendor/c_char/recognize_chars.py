@@ -113,7 +113,9 @@ class CharacterRecognizer:
                       "margin": margin, "status": "needs_review" if needs_review else "ok",
                       "message": "匹配较弱或候选相近，建议复核" if needs_review else "",
                       "candidates": candidates[:top_k]}
-            if best["label"] == "0":
+            # 8 位新能源牌的第三位是 D 或 F。0 和 T 离这两个字母很近时先记下来，
+            # 整牌凑齐后再按位置决定要不要改。分差沿用 0 和 D 之间原来的 0.05。
+            if best["label"] in ("0", "T"):
                 alts = [item for item in candidates if item["label"] in ("D", "F")
                         and best["similarity"] - item["similarity"] <= 0.05]
                 if alts:
@@ -196,10 +198,10 @@ class CharacterRecognizer:
         return [picked] + rest
 
     def _fill_energy_letter(self, results):
-        """8 位牌的序号里还没有 D/F 时，第三位上分差很小的 0 改回 D 或 F。
+        """8 位牌的序号里还没有 D/F 时，第三位上分差很小的 0 或 T 改回 D 或 F。
 
         小型新能源牌的第三位是能源字母。末位已经是 D/F 的大型新能源牌不动，
-        避免把皖A09670D 这种第三位的 0 改掉。
+        避免把皖A09670D 这种第三位的 0 改掉。T 和 D 的外形很近，分差仍用 0.05。
         """
         if len(results) != 8:
             for item in results:
@@ -211,7 +213,7 @@ class CharacterRecognizer:
         options = slot.pop("energy_alts", None) or []
         for item in results:
             item.pop("energy_alts", None)
-        if has_energy or slot.get("label") != "0" or similarity is None or not options:
+        if has_energy or slot.get("label") not in ("0", "T") or similarity is None or not options:
             return results
         pick = max(options, key=lambda item: item["similarity"])
         others = [item for item in slot.get("candidates") or [] if item["label"] != pick["label"]]

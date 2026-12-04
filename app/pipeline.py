@@ -587,9 +587,9 @@ class PlatePipeline:
                         zip(recognition["characters"], local_rec["characters"])):
                     if current.get("label") == other.get("label"):
                         continue
-                    # 第三位的 D/F 是按 8 位牌的位置留下的。局部阈值常把这一笔抹成 0，不能改回去。
+                    # 第三位的 D/F 是按 8 位牌的位置留下的。局部阈值常把这一笔抹成 0 或 T，不能改回去。
                     if (index == 2 and current.get("label") in ("D", "F")
-                            and other.get("label") == "0"):
+                            and other.get("label") in ("0", "T")):
                         continue
                     # 其余位置只在字母和数字之间换。单独一个省字换成另一个省，上面已经处理。
                     if not (current.get("label", "").isascii() and other.get("label", "").isascii()):
