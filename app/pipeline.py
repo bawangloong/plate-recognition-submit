@@ -213,6 +213,146 @@ def _drop_leading_stroke(recognition: dict, recognizer, boxes) -> dict | None:
     return updated
 
 
+def _join_split_province(recognition: dict, recognizer, boxes, binary):
+    """9 个字，省字被切成左边窄竖画和右边半个字，两半都读成了数字或字母。
+
+    右边那半还不是省份，不能按「拿掉窄竖画、省份留在第二位」处理。
+    两半只隔几个像素，拼回去认成一个省份，剩下的仍是字母加序号时，
+    才收成 8 位民用牌。第二位已经是省份的不并，避免把空隙带进完整的省字。
+    """
+    characters = [dict(item) for item in (recognition.get("characters") or [])]
+    if len(characters) != 9 or len(boxes) != 9 or binary is None:
+        return None
+    lead = characters[0].get("label") or ""
+    second = characters[1].get("label") or ""
+    third = characters[2].get("label") or ""
+    if not (lead.isascii() and lead.isdigit()
+            and second.isascii() and second.isalpha()
+            and third.isascii() and third.isalpha()):
+        return None
+    widths = [int(box[2]) for box in boxes]
+    heights = [int(box[3]) for box in boxes]
+    rest_w = sorted(widths[2:])
+    rest_h = sorted(heights[2:])
+    typical_w = rest_w[len(rest_w) // 2]
+    typical_h = rest_h[len(rest_h) // 2]
+    if typical_w <= 0 or typical_h <= 0:
+        return None
+    # 窄于正常字宽的一半，才不是字行里的「1」。右半也要比正常字窄，才是半个省字。
+    if widths[0] >= 0.50 * typical_w or widths[1] >= 0.75 * typical_w:
+        return None
+    if heights[0] < 0.70 * typical_h:
+        return None
+    x0, y0, w0, h0 = (int(value) for value in boxes[0])
+    x1, y1, w1, h1 = (int(value) for value in boxes[1])
+    if x1 < x0:
+        return None
+    gap = x1 - (x0 + w0)
+    if gap < -2 or gap > 8:
+        return None
+    overlap = min(y0 + h0, y1 + h1) - max(y0, y1)
+    if h0 <= 0 or h1 <= 0 or overlap < 0.60 * min(h0, h1):
+        return None
+    bw = binary
+    if getattr(bw, "ndim", 0) == 3:
+        bw = cv2.cvtColor(bw, cv2.COLOR_BGR2GRAY)
+    ink = np.asarray(bw) > 127
+    top, left = max(0, min(y0, y1)), max(0, min(x0, x1))
+    bottom = max(y0 + h0, y1 + h1)
+    right = max(x0 + w0, x1 + w1)
+    height, width = ink.shape[:2]
+    glyph = ink[top:min(height, bottom), left:min(width, right)]
+    if glyph.size == 0 or glyph.shape[0] < 4 or glyph.shape[1] < 4:
+        return None
+    from vendor.b_plate.segment_chars import _norm_char
+    from vendor.c_char.labels import PROVINCES
+    merged_img = _norm_char(glyph)
+    rec = recognizer.recognize_chars([merged_img], layout="unrestricted", top_k=3)
+    merged = dict((rec.get("characters") or [{}])[0])
+    label = merged.get("label") or ""
+    similarity = merged.get("similarity")
+    if label not in PROVINCES or similarity is None or float(similarity) < 0.80:
+        return None
+    merged["position"] = 0
+    rest = []
+    for index, item in enumerate(characters[2:], start=1):
+        kept_item = dict(item)
+        kept_item["position"] = index
+        rest.append(kept_item)
+    kept = recognizer._fill_energy_letter([merged] + rest)
+    text = "".join(item.get("label", "") for item in kept)
+    if not _civilian_eight(text):
+        return None
+    updated = dict(recognition)
+    updated["characters"] = kept
+    updated["text"] = text
+    updated["character_count"] = 8
+    updated["layout"] = "standard"
+    return updated, merged_img
+
+
+def _split_wide_glyph(recognition, recognizer, boxes, binary, chars):
+    """7 个字里有一块大约两倍宽，中间有一道浅缝。
+
+    两个字粘成一块时，整牌换阈值常常切不开。只在序号位上、比旁边的字
+    宽出一倍、而且缝里的墨明显更少时，从这道缝切开。新的 8 位民用牌
+    平均分要到 0.90，并且高于现在这 7 位，才换。读得稳的 7 位不动。
+    """
+    characters = list(recognition.get("characters") or [])
+    if (len(characters) != 7 or len(boxes) != 7 or binary is None
+            or len(chars) != 7):
+        return None
+    widths = [int(box[2]) for box in boxes]
+    others = sorted(widths)
+    # 最宽的那块先拿开，用剩下的中位宽度当正常字宽。
+    wide_index = max(range(7), key=lambda index: widths[index])
+    if wide_index < 2:
+        return None
+    rest = sorted(width for index, width in enumerate(widths) if index != wide_index)
+    typical = rest[len(rest) // 2]
+    if typical <= 0 or widths[wide_index] < 1.80 * typical:
+        return None
+    bw = binary
+    if getattr(bw, "ndim", 0) == 3:
+        bw = cv2.cvtColor(bw, cv2.COLOR_BGR2GRAY)
+    ink = np.asarray(bw) > 127
+    x, y, w, h = (int(value) for value in boxes[wide_index])
+    height, width = ink.shape[:2]
+    x0, y0 = max(0, x), max(0, y)
+    roi = ink[y0:min(height, y + h), x0:min(width, x + w)]
+    if roi.size == 0 or roi.shape[1] < 8:
+        return None
+    columns = roi.sum(axis=0)
+    left = int(roi.shape[1] * 0.30)
+    right = int(roi.shape[1] * 0.70)
+    if right <= left:
+        return None
+    cut = left + int(np.argmin(columns[left:right]))
+    if float(np.median(columns)) <= 0 or columns[cut] > 0.40 * float(np.median(columns)):
+        return None
+    from vendor.b_plate.segment_chars import _norm_char
+    left_img = _norm_char(roi[:, :cut])
+    right_img = _norm_char(roi[:, cut:])
+    new_chars = list(chars[:wide_index]) + [left_img, right_img] + list(chars[wide_index + 1:])
+    try:
+        rec = recognizer.recognize_chars(new_chars, layout="standard", top_k=3)
+    except Exception:
+        LOG.debug("切开宽字识别失败", exc_info=True)
+        return None
+    text = rec.get("text") or ""
+    new_sim = _mean_similarity(rec)
+    if (not _civilian_eight(text) or new_sim < 0.90
+            or new_sim <= _mean_similarity(recognition)):
+        return None
+    x1 = x0 + cut
+    left_box = [x0, y0, cut, int(roi.shape[0])]
+    right_box = [x1, y0, int(roi.shape[1]) - cut, int(roi.shape[0])]
+    new_boxes = [list(box) for box in boxes[:wide_index]]
+    new_boxes += [left_box, right_box]
+    new_boxes += [list(box) for box in boxes[wide_index + 1:]]
+    return rec, new_chars, new_boxes
+
+
 def _drop_glare_fragment(recognition: dict, recognizer, boxes, norm) -> dict | None:
     """9 个字，最左边是一块没有墨迹的红光，后面才是省份。
 
@@ -932,6 +1072,70 @@ class PlatePipeline:
 
         color_name = (plate.get("color") or {}).get("color")
         washed = getattr(det.get("_region"), "washed", False)
+        if color_name in ("green", "white"):
+            # 窄竖画后面已经是省份时只拿掉这一笔，不并回省字。照白牌上面已经做过。
+            if not washed and plate["segmentation"].get("count") == 9:
+                scrap = _drop_leading_stroke(
+                    plate["recognition"], recognizer,
+                    plate["segmentation"].get("boxes") or [])
+                if scrap is not None:
+                    plate["recognition"] = scrap
+                    plate["text"] = scrap.get("text", "") or ""
+                    if plate.get("chars"):
+                        plate["chars"] = plate["chars"][1:]
+                    seg["count"] = 8
+                    plate["segmentation"]["count"] = 8
+                    boxes = plate["segmentation"].get("boxes") or []
+                    if len(boxes) == 9:
+                        plate["segmentation"]["boxes"] = boxes[1:]
+                    if plate["segmentation"].get("status") == "count_abnormal":
+                        plate["segmentation"]["status"] = "ok"
+                        plate["segmentation"]["message"] = ""
+            # 省字被切成两半、两半都不是汉字。已经认成省份的窄竖画不并回去。
+            joined = _join_split_province(
+                plate["recognition"], recognizer,
+                plate["segmentation"].get("boxes") or [],
+                (plate.get("views") or {}).get("binary"))
+            if joined is not None:
+                updated, glyph = joined
+                plate["recognition"] = updated
+                plate["text"] = updated.get("text", "") or ""
+                chars_now = list(plate.get("chars") or [])
+                if len(chars_now) == 9:
+                    plate["chars"] = [glyph] + chars_now[2:]
+                boxes_now = list(plate["segmentation"].get("boxes") or [])
+                if len(boxes_now) == 9:
+                    x0 = min(int(boxes_now[0][0]), int(boxes_now[1][0]))
+                    y0 = min(int(boxes_now[0][1]), int(boxes_now[1][1]))
+                    x1 = max(int(boxes_now[0][0]) + int(boxes_now[0][2]),
+                             int(boxes_now[1][0]) + int(boxes_now[1][2]))
+                    y1 = max(int(boxes_now[0][1]) + int(boxes_now[0][3]),
+                             int(boxes_now[1][1]) + int(boxes_now[1][3]))
+                    union = [x0, y0, x1 - x0, y1 - y0]
+                    plate["segmentation"]["boxes"] = [union] + [
+                        list(box) for box in boxes_now[2:]]
+                plate["segmentation"]["count"] = 8
+                seg["count"] = 8
+                if plate["segmentation"].get("status") == "count_abnormal":
+                    plate["segmentation"]["status"] = "ok"
+                    plate["segmentation"]["message"] = ""
+            if plate["segmentation"].get("count") == 7:
+                split = _split_wide_glyph(
+                    plate["recognition"], recognizer,
+                    plate["segmentation"].get("boxes") or [],
+                    (plate.get("views") or {}).get("binary"),
+                    plate.get("chars") or [])
+                if split is not None:
+                    rec, new_chars, new_boxes = split
+                    plate["recognition"] = rec
+                    plate["text"] = rec.get("text", "") or ""
+                    plate["chars"] = new_chars
+                    plate["segmentation"]["boxes"] = new_boxes
+                    plate["segmentation"]["count"] = 8
+                    seg["count"] = 8
+                    if plate["segmentation"].get("status") == "count_abnormal":
+                        plate["segmentation"]["status"] = "ok"
+                        plate["segmentation"]["message"] = ""
         if color_name == "green" or washed:
             rare = _drop_rare_serial(
                 plate["recognition"], recognizer, plate.get("chars") or [])
