@@ -359,6 +359,86 @@ def _split_wide_glyph(recognition, recognizer, boxes, binary, chars):
     return rec, new_chars, new_boxes
 
 
+def _fill_faint_gap(recognition, recognizer, boxes, chars, crop_bgr):
+    """7 个字里有一处空档，淡字没有被切出来。
+
+    整牌换阈值时，淡字仍可能低于旁边的字。只在序号里比正常字还宽的那一处
+    空档里，找比局部背景更暗的笔画，省份和字母之间的圆点不补。空档里没有
+    这种笔画就不补。补上之后必须是 8 位民用牌，平均分仍要到 0.90。淡字会把
+    平均分拉低一点，比原来的 7 位低过 0.03 就不换。
+    """
+    characters = list(recognition.get("characters") or [])
+    if (len(characters) != 7 or len(boxes) != 7 or len(chars) != 7
+            or crop_bgr is None):
+        return None
+    widths = [int(box[2]) for box in boxes]
+    heights = [int(box[3]) for box in boxes]
+    median_width = float(np.median(widths))
+    median_height = float(np.median(heights))
+    if median_width < 8 or median_height < 8:
+        return None
+    gaps = [
+        int(right[0]) - (int(left[0]) + int(left[2]))
+        for left, right in zip(boxes, boxes[1:])
+    ]
+    serial = [(index, gap) for index, gap in enumerate(gaps) if index >= 2]
+    if len(serial) < 2:
+        return None
+    gap_index, gap = max(serial, key=lambda item: item[1])
+    others = [item for index, item in serial if index != gap_index]
+    other_median = float(np.median(others))
+    if not (1.15 * median_width <= gap <= 1.80 * median_width):
+        return None
+    if gap < other_median + 24:
+        return None
+    left, right = boxes[gap_index], boxes[gap_index + 1]
+    x0 = int(left[0]) + int(left[2])
+    x1 = int(right[0])
+    y0 = min(int(left[1]), int(right[1]))
+    y1 = max(int(left[1]) + int(left[3]), int(right[1]) + int(right[3]))
+    if x1 - x0 < 8 or y1 <= y0:
+        return None
+    from vendor.b_plate.segment_chars import _norm_char, _normalize_size, to_gray
+    rgb = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB)
+    gray = to_gray(_normalize_size(rgb))
+    height, width = gray.shape[:2]
+    band = gray[max(0, y0):min(height, y1), max(0, x0):min(width, x1)]
+    if band.size == 0 or band.shape[1] < 8:
+        return None
+    blur = cv2.GaussianBlur(band, (0, 0), 8)
+    darker = blur.astype(np.int16) - band.astype(np.int16)
+    # 平坦空档的最暗像素也只是噪声。要有一截明显暗过背景的笔画才补。
+    if float(np.percentile(darker, 95)) < 10:
+        return None
+    ink = band.astype(np.float32) / (blur.astype(np.float32) + 1.0) <= 0.94
+    cols = np.flatnonzero(ink.any(axis=0))
+    rows = np.flatnonzero(ink.any(axis=1))
+    if len(cols) < 3 or len(rows) < 3:
+        return None
+    glyph = ink[rows[0]:rows[-1] + 1, cols[0]:cols[-1] + 1]
+    if glyph.shape[0] < 0.55 * median_height:
+        return None
+    if not (0.25 * median_width <= glyph.shape[1] <= 1.80 * median_width):
+        return None
+    new_chars = list(chars[:gap_index + 1]) + [_norm_char(glyph)]
+    new_chars.extend(chars[gap_index + 1:])
+    try:
+        rec = recognizer.recognize_chars(new_chars, layout="standard", top_k=3)
+    except Exception:
+        LOG.debug("空档补字识别失败", exc_info=True)
+        return None
+    text = rec.get("text") or ""
+    sim = _mean_similarity(rec)
+    current = _mean_similarity(recognition)
+    if not _civilian_eight(text) or sim < 0.90 or sim < current - 0.03:
+        return None
+    slot = [x0, y0, x1 - x0, y1 - y0]
+    new_boxes = [list(box) for box in boxes[:gap_index + 1]]
+    new_boxes.append(slot)
+    new_boxes.extend(list(box) for box in boxes[gap_index + 1:])
+    return rec, new_chars, new_boxes
+
+
 def _drop_glare_fragment(recognition: dict, recognizer, boxes, norm) -> dict | None:
     """9 个字，最左边是一块没有墨迹的红光，后面才是省份。
 
@@ -1131,6 +1211,12 @@ class PlatePipeline:
                     plate["segmentation"].get("boxes") or [],
                     (plate.get("views") or {}).get("binary"),
                     plate.get("chars") or [])
+                if split is None and not washed:
+                    split = _fill_faint_gap(
+                        plate["recognition"], recognizer,
+                        plate["segmentation"].get("boxes") or [],
+                        plate.get("chars") or [],
+                        plate.get("crop"))
                 if split is not None:
                     rec, new_chars, new_boxes = split
                     plate["recognition"] = rec
