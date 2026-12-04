@@ -159,6 +159,53 @@ def _drop_leading_stroke(recognition: dict, recognizer, boxes) -> dict | None:
     return updated
 
 
+def _drop_glare_fragment(recognition: dict, recognizer, boxes, norm) -> dict | None:
+    """9 个字，最左边是一块没有墨迹的红光，后面才是省份。
+
+    这不是窄竖画，也不是落在字行下面的半截牌框。红光把省份挤到第二位，
+    序号规则会把省份改成字母，前两位就没有汉字，整牌被丢掉。
+    真字再淡也有深色笔画；这块只有红光时才拿掉。省份留在第一位，
+    剩下的按 8 位民用牌处理。读不成 8 位民用牌就不动。
+    """
+    characters = [dict(item) for item in (recognition.get("characters") or [])]
+    if len(characters) != 9 or len(boxes) != 9 or norm is None:
+        return None
+    from vendor.c_char.labels import PROVINCES
+    lead = characters[0].get("label") or ""
+    province = characters[1].get("label") or ""
+    serial = characters[2].get("label") or ""
+    if not (lead.isascii() and lead.isalpha() and province in PROVINCES
+            and serial.isascii() and serial.isalpha()):
+        return None
+    if int(boxes[0][0]) > 4:
+        return None
+    x, y, w, h = (int(value) for value in boxes[0])
+    if w <= 0 or h <= 0:
+        return None
+    height, width = norm.shape[:2]
+    x0, y0 = max(0, x), max(0, y)
+    roi = norm[y0:min(height, y + h), x0:min(width, x + w)]
+    if roi.size == 0 or roi.ndim != 3 or roi.shape[2] < 3:
+        return None
+    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+    blue, green, red = cv2.split(roi)
+    redder = ((red.astype(np.int16) > green.astype(np.int16) + 15)
+              & (red.astype(np.int16) > blue.astype(np.int16) + 15))
+    # 同一块牌上的真字最浅也到灰度 131，而且不发红。红光最暗也有 160，一多半像素是红的。
+    if int(gray.min()) < 140 or float(redder.mean()) < 0.40:
+        return None
+    kept = recognizer._fill_energy_letter(characters[1:])
+    text = "".join(item.get("label", "") for item in kept)
+    if not _civilian_eight(text):
+        return None
+    updated = dict(recognition)
+    updated["characters"] = kept
+    updated["text"] = text
+    updated["character_count"] = 8
+    updated["layout"] = "standard"
+    return updated
+
+
 def _drop_rare_serial(recognition: dict, recognizer, glyphs) -> dict | None:
     """普通绿牌的序号只有字母和数字。
 
@@ -665,6 +712,10 @@ class PlatePipeline:
                     if (index == 2 and current.get("label") in ("D", "F")
                             and other.get("label") in ("0", "T")):
                         continue
+                    # 序号里刚按分差从 T 改回的 0，也不要被局部阈值改回去。
+                    if (index >= 3 and current.get("label") == "0"
+                            and other.get("label") == "T" and current.get("from_zero_alt")):
+                        continue
                     # 其余位置只在字母和数字之间换。单独一个省字换成另一个省，上面已经处理。
                     if not (current.get("label", "").isascii() and other.get("label", "").isascii()):
                         continue
@@ -757,6 +808,10 @@ class PlatePipeline:
             if scrap is None:
                 scrap = _drop_leading_stroke(
                     plate["recognition"], recognizer, boxes_now)
+            if scrap is None:
+                scrap = _drop_glare_fragment(
+                    plate["recognition"], recognizer, boxes_now,
+                    (seg.get("stages") or {}).get("norm"))
             if scrap is not None:
                 plate["recognition"] = scrap
                 plate["text"] = scrap.get("text", "") or ""
@@ -780,6 +835,9 @@ class PlatePipeline:
                 plate["recognition"] = rare
                 plate["text"] = rare.get("text", "") or ""
 
+        for item in plate["recognition"].get("characters") or []:
+            item.pop("from_zero_alt", None)
+            item.pop("zero_alt", None)
         sims = [c.get("similarity") for c in plate["recognition"].get("characters", [])
                 if c.get("similarity") is not None]
         if sims:

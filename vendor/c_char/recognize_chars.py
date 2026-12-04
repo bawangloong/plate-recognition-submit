@@ -120,6 +120,18 @@ class CharacterRecognizer:
                         and best["similarity"] - item["similarity"] <= 0.05]
                 if alts:
                     result["energy_alts"] = alts
+            # T 和 0 也是同一档分差。序号里的 T 可以改回 0。
+            # 第三位上，这个 0 若再离 D/F 不超过 0.05，仍按能源字母改，不把分差放宽。
+            if best["label"] == "T":
+                zero = next((item for item in candidates if item["label"] == "0"), None)
+                if zero is not None and best["similarity"] - zero["similarity"] <= 0.05:
+                    result["zero_alt"] = zero
+                    have = {item["label"] for item in result.get("energy_alts") or []}
+                    chained = [item for item in candidates if item["label"] in ("D", "F")
+                               and item["label"] not in have
+                               and zero["similarity"] - item["similarity"] <= 0.05]
+                    if chained:
+                        result["energy_alts"] = list(result.get("energy_alts") or []) + chained
             results.append(result)
         return results
 
@@ -202,10 +214,13 @@ class CharacterRecognizer:
 
         小型新能源牌的第三位是能源字母。末位已经是 D/F 的大型新能源牌不动，
         避免把皖A09670D 这种第三位的 0 改掉。T 和 D 的外形很近，分差仍用 0.05。
+        第三位改完之后，后面的 T 若离 0 也不超过这个分差，改回数字。
+        省份和发牌字母不动，分差更大的 T 也不动。
         """
         if len(results) != 8:
             for item in results:
                 item.pop("energy_alts", None)
+                item.pop("zero_alt", None)
             return results
         has_energy = any(item.get("label") in ("D", "F") for item in results[2:])
         slot = results[2]
@@ -213,16 +228,30 @@ class CharacterRecognizer:
         options = slot.pop("energy_alts", None) or []
         for item in results:
             item.pop("energy_alts", None)
-        if has_energy or slot.get("label") not in ("0", "T") or similarity is None or not options:
-            return results
-        pick = max(options, key=lambda item: item["similarity"])
-        others = [item for item in slot.get("candidates") or [] if item["label"] != pick["label"]]
-        # 这是版面位置上的改判，分差留大一些，免得后面的局部阈值又改回 0。
-        slot["label"] = pick["label"]
-        slot["similarity"] = pick["similarity"]
-        slot["margin"] = 0.05
-        slot["candidates"] = [pick] + others
-        slot["status"] = "needs_review"
+        if (not has_energy and slot.get("label") in ("0", "T")
+                and similarity is not None and options):
+            pick = max(options, key=lambda item: item["similarity"])
+            others = [item for item in slot.get("candidates") or [] if item["label"] != pick["label"]]
+            # 这是版面位置上的改判，分差留大一些，免得后面的局部阈值又改回 0。
+            slot["label"] = pick["label"]
+            slot["similarity"] = pick["similarity"]
+            slot["margin"] = 0.05
+            slot["candidates"] = [pick] + others
+            slot["status"] = "needs_review"
+        first = results[0].get("label") or ""
+        second = results[1].get("label") or ""
+        civilian = (not first.isascii()) and second.isascii() and second.isalpha()
+        for index, item in enumerate(results):
+            zero = item.pop("zero_alt", None)
+            if not civilian or index < 3 or item.get("label") != "T" or not zero:
+                continue
+            others = [cand for cand in item.get("candidates") or [] if cand.get("label") != "0"]
+            item["label"] = "0"
+            item["similarity"] = zero["similarity"]
+            item["margin"] = 0.05
+            item["candidates"] = [zero] + others
+            item["status"] = "needs_review"
+            item["from_zero_alt"] = True
         return results
 
     def _read(self, characters, allowed_at, top_k):
