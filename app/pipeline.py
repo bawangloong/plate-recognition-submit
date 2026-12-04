@@ -122,6 +122,43 @@ def _drop_border_scrap(recognition: dict, recognizer, boxes) -> dict | None:
     return updated
 
 
+def _drop_leading_stroke(recognition: dict, recognizer, boxes) -> dict | None:
+    """9 个字，开头是一笔完整高度、但比「1」还窄的数字，后面才是省份。
+
+    这一笔是省字左边拆出去的竖画，不是字行里的字。并回省字会把空隙一起带上，
+    省份反而认错，所以只把这一笔从字行里拿开。正常宽度的字不动。
+    省份留在第一位，剩下的按 8 位民用牌处理。
+    """
+    characters = [dict(item) for item in (recognition.get("characters") or [])]
+    if len(characters) != 9 or len(boxes) != 9:
+        return None
+    from vendor.c_char.labels import PROVINCES
+    lead = characters[0].get("label") or ""
+    province = characters[1].get("label") or ""
+    serial = characters[2].get("label") or ""
+    if not (lead.isascii() and lead.isdigit() and province in PROVINCES
+            and serial.isascii() and serial.isalpha()):
+        return None
+    heights = [int(box[3]) for box in boxes]
+    widths = [int(box[2]) for box in boxes]
+    rest_h = sorted(heights[1:])
+    rest_w = sorted(widths[1:])
+    typical_h = rest_h[len(rest_h) // 2]
+    typical_w = rest_w[len(rest_w) // 2]
+    if typical_h <= 0 or typical_w <= 0:
+        return None
+    # 完整高度，所以不是下沿的半截牌框。窄于正常字宽的一半，才不是字行里的「1」。
+    if heights[0] < 0.75 * typical_h or widths[0] >= 0.50 * typical_w:
+        return None
+    kept = recognizer._fill_energy_letter(characters[1:])
+    updated = dict(recognition)
+    updated["characters"] = kept
+    updated["text"] = "".join(item.get("label", "") for item in kept)
+    updated["character_count"] = 8
+    updated["layout"] = "standard"
+    return updated
+
+
 def _drop_rare_serial(recognition: dict, recognizer, glyphs) -> dict | None:
     """普通绿牌的序号只有字母和数字。
 
@@ -713,10 +750,13 @@ class PlatePipeline:
                 plate["segmentation"]["status"] = "ok"
                 plate["segmentation"]["message"] = ""
         elif getattr(det.get("_region"), "washed", False):
-            # 照白补回来的牌，省份还在，只是被左边半截挤到了第二位。
+            # 照白补回来的牌，省份还在，只是被左边一笔挤到了第二位。
+            boxes_now = plate["segmentation"].get("boxes") or []
             scrap = _drop_border_scrap(
-                plate["recognition"], recognizer,
-                plate["segmentation"].get("boxes") or [])
+                plate["recognition"], recognizer, boxes_now)
+            if scrap is None:
+                scrap = _drop_leading_stroke(
+                    plate["recognition"], recognizer, boxes_now)
             if scrap is not None:
                 plate["recognition"] = scrap
                 plate["text"] = scrap.get("text", "") or ""
