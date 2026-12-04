@@ -139,18 +139,25 @@ def _washed_read_ok(text: str) -> bool:
 
 def _one_insertion(shorter: str, longer: str) -> bool:
     """longer 比 shorter 只多一个字符，其余字符顺序不变。"""
+    return _inserted_char(shorter, longer) is not None
+
+
+def _inserted_char(shorter: str, longer: str) -> str | None:
+    """longer 只比 shorter 多出来的那一个字符。对不上时返回 None。"""
     if len(longer) != len(shorter) + 1:
-        return False
+        return None
     index = 0
-    skipped = False
+    extra = None
     for char in longer:
         if index < len(shorter) and char == shorter[index]:
             index += 1
-        elif not skipped:
-            skipped = True
+        elif extra is None:
+            extra = char
         else:
-            return False
-    return skipped and index == len(shorter)
+            return None
+    if extra is None or index != len(shorter):
+        return None
+    return extra
 
 
 def _adds_glyphs(old_boxes, new_boxes) -> bool:
@@ -556,6 +563,61 @@ class PlatePipeline:
                     plate["recognition"] = recognition
                     plate["text"] = "".join(
                         c.get("label", "") for c in recognition["characters"])
+        # 照白补回的牌少一个数字时，原来的局部阈值会把光晕收成第九笔。
+        # 笔画略收紧后如果刚好是 8 位民用牌、而且只多出一个字母或数字，才换上。
+        if (getattr(det.get("_region"), "washed", False) and seg["count"] == 7
+                and len(plate["text"]) == 7 and not plate["text"][0].isascii()
+                and plate["text"][1].isascii() and plate["text"][1].isalpha()):
+            try:
+                tight_seg = segment_plate(
+                    crop, assume_bgr=True, prefer_dark_text=prefer_dark,
+                    debug=True, min_char_width_ratio=0.10, lift_red=lift_red,
+                    threshold="local", local_c=6)
+            except Exception:
+                LOG.debug("收紧局部阈值失败", exc_info=True)
+                tight_seg = None
+            tight_rec = None
+            if tight_seg is not None and tight_seg["count"] >= 8:
+                boxes = list(tight_seg["boxes"])
+                chars = list(tight_seg["chars"])
+                # 行首行尾比中间的字窄很多的一笔是牌边，不是丢掉的数字。
+                while len(boxes) > 8:
+                    widths = sorted(box[2] for box in boxes)
+                    typical = widths[len(widths) // 2]
+                    if boxes[0][2] < 0.40 * typical:
+                        boxes.pop(0)
+                        chars.pop(0)
+                    elif boxes[-1][2] < 0.40 * typical:
+                        boxes.pop()
+                        chars.pop()
+                    else:
+                        break
+                tight_seg = dict(tight_seg)
+                tight_seg["boxes"] = boxes
+                tight_seg["chars"] = chars
+                tight_seg["count"] = len(boxes)
+            if tight_seg is not None and tight_seg["count"] == 8:
+                try:
+                    tight_rec = recognizer.recognize_chars(
+                        tight_seg["chars"], layout="standard", top_k=3)
+                except Exception:
+                    LOG.debug("收紧局部阈值识别失败", exc_info=True)
+            tight_text = tight_rec.get("text", "") if tight_rec is not None else ""
+            inserted = _inserted_char(plate["text"], tight_text)
+            if (tight_rec is not None and _civilian_eight(tight_text)
+                    and inserted is not None and inserted.isascii()
+                    and _mean_similarity(tight_rec) >= 0.84):
+                seg = tight_seg
+                recognition = tight_rec
+                plate["segmentation"] = {
+                    "count": 8,
+                    "status": "ok",
+                    "boxes": [list(map(int, b)) for b in tight_seg["boxes"]],
+                    "message": "",
+                }
+                plate["chars"] = tight_seg["chars"]
+                plate["recognition"] = recognition
+                plate["text"] = tight_text
         trimmed = _drop_border_digit(plate["recognition"], recognizer)
         if trimmed is not None:
             plate["recognition"] = trimmed

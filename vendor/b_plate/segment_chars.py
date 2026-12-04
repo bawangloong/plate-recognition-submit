@@ -554,14 +554,18 @@ def _tighten_single_row(boxes):
     return tightened or boxes
 
 
-def _local_binarize(gray):
-    """局部阈值。整牌一张 Otsu 会在反光处把细笔画抹掉，局部均值能留下这些笔画。"""
+def _local_binarize(gray, c=4):
+    """局部阈值。整牌一张 Otsu 会在反光处把细笔画抹掉，局部均值能留下这些笔画。
+
+    c 越大，越暗的像素才算笔画。照白后几乎看不见的数字，c=4 会把光晕也收进来，
+    笔画粘成另一个字；略收紧才能分开。
+    """
     import cv2
     image = gray.astype(np.uint8)
     if int(image.max()) <= 1:
         image = image * np.uint8(255)
     binary = cv2.adaptiveThreshold(
-        image, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 45, 4)
+        image, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 45, int(c))
     return binary > 0, True
 
 
@@ -602,7 +606,8 @@ def _cut_chars(bw, min_char_width_ratio):
 
 
 def segment_plate(img, assume_bgr=False, prefer_dark_text=None, debug=False,
-                  min_char_width_ratio=0.25, lift_red=False, threshold="otsu"):
+                  min_char_width_ratio=0.25, lift_red=False, threshold="otsu",
+                  local_c=4):
     """
     分割单块车牌。
 
@@ -634,7 +639,7 @@ def segment_plate(img, assume_bgr=False, prefer_dark_text=None, debug=False,
     gray = to_gray(norm, lift_red=lift_red)
 
     if threshold == "local":
-        bw, polarity = _local_binarize(gray)
+        bw, polarity = _local_binarize(gray, local_c)
     else:
         bw, polarity = binarize(gray, prefer_dark_text)
     boxes, bw = _cut_chars(bw, min_char_width_ratio)
