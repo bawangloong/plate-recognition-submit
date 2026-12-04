@@ -417,6 +417,49 @@ class PlatePipeline:
                 crop = strip_plate_frame(rectified, keep_interior=True)
                 plate["crop"] = crop
                 seg = alt_seg
+        # 矫正会把框向外扩一圈。旁边的深色车身被扩进来之后，整牌阈值把字粘成几块。
+        # 绿牌和白牌切不到 7 个字时，退回检测框本身再切。只有收成 8 位民用牌才换上。
+        region = det.get("_region")
+        if (seg["count"] <= 6 and color["color"] in ("green", "white")
+                and region is not None and not getattr(region, "washed", False)
+                and getattr(region, "quad", None)):
+            saved_quad = region.quad
+            points = np.asarray(saved_quad, dtype=np.float32)
+            center = points.mean(axis=0)
+            factor = getattr(getattr(self.backend, "rectify_plate", None), "EXPAND", 1.12)
+            region.quad = ((points - center) / float(factor) + center).tolist()
+            try:
+                tight_rect = self.backend.rectify(image_bgr, det)
+            except Exception:
+                LOG.debug("收回外扩失败", exc_info=True)
+                tight_rect = None
+            finally:
+                region.quad = saved_quad
+            if isinstance(tight_rect, np.ndarray) and tight_rect.size:
+                # 去框有时会把收紧后的字一起抹掉。去框切不成 8 位，就用没去框的图。
+                for tight_crop in (strip_plate_frame(tight_rect), tight_rect):
+                    try:
+                        tight_seg = segment_plate(
+                            tight_crop, assume_bgr=True, prefer_dark_text=prefer_dark,
+                            debug=True, min_char_width_ratio=0.10, lift_red=lift_red)
+                    except Exception:
+                        LOG.debug("收回外扩后分割失败", exc_info=True)
+                        continue
+                    if tight_seg["count"] != 8:
+                        continue
+                    try:
+                        tight_rec = self.recognizer.recognize_chars(
+                            tight_seg["chars"], layout="standard", top_k=3)
+                    except Exception:
+                        LOG.debug("收回外扩后识别失败", exc_info=True)
+                        continue
+                    tight_text = tight_rec.get("text", "") or ""
+                    if (_civilian_eight(tight_text)
+                            and _mean_similarity(tight_rec) >= 0.84):
+                        crop = tight_crop
+                        plate["crop"] = crop
+                        seg = tight_seg
+                        break
         plate["timings"]["segment_ms"] = elapsed_ms(t)
         plate["segmentation"] = {
             "count": seg["count"],
