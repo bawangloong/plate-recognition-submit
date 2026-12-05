@@ -20,12 +20,11 @@ def _font(size: int):
         return None
 
 
-def strip_plate_frame(crop: np.ndarray) -> np.ndarray:
+def strip_plate_frame(crop: np.ndarray, keep_interior: bool = False) -> np.ndarray:
     """去掉与字符同色的车牌外框（蓝牌白框、黑牌白框），避免被当成字符。
 
-    B 的处理链会删除“贴边”的连通域，但当 A 的裁剪把外框带进来、外框与图像
-    边缘还有几个像素时，内框会残留并连成一整条，导致投影切分失败。这里在
-    交给 B 之前，把“又宽又高/细长条”且靠近边缘的连通域抹成车牌底色。
+    外框是贴边的细线。它和字连成同一个连通域时，只抹掉贴边的像素，字留在牌面里。
+    连通域几乎全是边线时，整块抹掉。
     """
     if crop is None or crop.size == 0:
         return crop
@@ -39,22 +38,36 @@ def strip_plate_frame(crop: np.ndarray) -> np.ndarray:
     if n <= 1:
         return crop
     bg = np.median(crop.reshape(-1, 3), axis=0).astype(np.uint8)
+    inset_y, inset_x = max(2, int(0.08 * h)), max(2, int(0.04 * w))
+    border = np.zeros(ink.shape, dtype=bool)
+    border[:inset_y, :] = True
+    border[-inset_y:, :] = True
+    border[:, :inset_x] = True
+    border[:, -inset_x:] = True
     out = crop.copy()
     for i in range(1, n):
         x, y, ww, hh, area = stats[i]
         if area < 0.0005 * h * w:
             continue
         wide, tall = ww > 0.78 * w, hh > 0.78 * h
-        thin_h = hh < 0.16 * h
-        thin_w = ww < 0.16 * w
+        thin_h = hh < 0.12 * h
+        # 竖框只有几像素宽。车牌字符即使是“1”也比框线宽，不能按 16% 板宽去删。
+        thin_w = ww < 0.035 * w
         frame = (wide and tall) or (wide and thin_h) or (tall and thin_w)
         if not frame:
             continue
         # 只处理靠近边缘的框线，避免误伤细长的字符“1”
         near_edge = (x < 0.10 * w or y < 0.10 * h
                      or x + ww > 0.90 * w or y + hh > 0.90 * h)
-        if near_edge:
-            out[labels == i] = bg
+        if not near_edge:
+            continue
+        component = labels == i
+        interior = int((component & ~border).sum())
+        # 框本身几乎都贴着边，整块抹掉。和字连成一块、而且调用方允许保留内部时，只抹边上的框。
+        if keep_interior and interior >= 0.40 * int(component.sum()):
+            out[component & border] = bg
+        else:
+            out[component] = bg
     return out
 
 
