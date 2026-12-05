@@ -1,15 +1,15 @@
 {
   "feature_version": "numpy-hog32-root-pixel045-v2",
   "feature_dim": 1348,
-  "samples": 24816,
+  "samples": 24822,
   "classes": 78,
   "class_counts": {
-    "0": 753,
+    "0": 754,
     "1": 526,
-    "2": 611,
+    "2": 612,
     "3": 613,
     "4": 502,
-    "5": 987,
+    "5": 989,
     "6": 736,
     "7": 845,
     "8": 1136,
@@ -55,7 +55,7 @@
     "新": 174,
     "晋": 192,
     "桂": 178,
-    "沪": 423,
+    "沪": 424,
     "津": 339,
     "浙": 392,
     "渝": 182,
@@ -64,7 +64,7 @@
     "澳": 169,
     "琼": 178,
     "甘": 180,
-    "皖": 424,
+    "皖": 425,
     "粤": 323,
     "苏": 420,
     "蒙": 188,
@@ -338,18 +338,28 @@
   "incoming_small_glare_special_added": 658,
   "small70_crops_excluded": 424,
   "small70_note": "8x20 resized crops no longer contain a readable glyph, so they were not kept as prototypes",
-  "seen_misrank_added": 16,
+  "seen_misrank_added": 22,
   "seen_misrank_by_class": {
-    "0": 1,
+    "0": 2,
     "1": 1,
-    "5": 1,
+    "2": 1,
+    "5": 3,
     "6": 3,
     "7": 1,
     "8": 2,
     "9": 1,
     "A": 1,
     "D": 3,
-    "皖": 2
+    "沪": 1,
+    "皖": 3
   },
-  "seen_misrank_note": "one covered glyph per confusion from seen error plates, true label not rank 1, gap at most 0.04"
+  "seen_misrank_note": "one covered glyph per confusion from seen error plates, true label not rank 1, gap at most 0.04",
+  "seen_misrank_batch2": 6,
+  "seen_misrank_batch2_by_class": {
+    "0": 1,
+    "2": 1,
+    "5": 2,
+    "沪": 1,
+    "皖": 1
+  }
 }
