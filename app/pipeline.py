@@ -439,6 +439,67 @@ def _fill_faint_gap(recognition, recognizer, boxes, chars, crop_bgr):
     return rec, new_chars, new_boxes
 
 
+def _tighten_read_box(image_bgr, region, plate, rectify_plate):
+    """字已经是 8 位民用牌，框却比字行空出一圈。
+
+    字行外面先留一圈边，再把多余的空白收回去。读数不动，也不把框收到笔画上。
+    小窗里切出来的、照白补回来的，框和这张矫正图对不上，不动。
+    """
+    if region is None or getattr(region, "read_quad", None) is not None:
+        return None
+    if getattr(region, "washed", False):
+        return None
+    boxes = [tuple(int(v) for v in box) for box in (plate.get("segmentation") or {}).get("boxes") or []]
+    binary = (plate.get("views") or {}).get("binary")
+    if binary is None or len(boxes) != 8:
+        return None
+    height, width = binary.shape[:2]
+    x0 = min(box[0] for box in boxes)
+    y0 = min(box[1] for box in boxes)
+    x1 = max(box[0] + box[2] for box in boxes)
+    y1 = max(box[1] + box[3] for box in boxes)
+    char_w, char_h = x1 - x0, y1 - y0
+    if char_w < 8 or char_h < 8:
+        return None
+    # 字行四周留边：宽留字宽的一成，高留字高的将近两成。只收回这圈外面的空白。
+    keep_x, keep_y = 0.10 * char_w, 0.18 * char_h
+    left = max(0.0, x0 - keep_x)
+    right = max(0.0, (width - x1) - keep_x)
+    top = max(0.0, y0 - keep_y)
+    bottom = max(0.0, (height - y1) - keep_y)
+    if left + right + top + bottom < 1:
+        return None
+    try:
+        rectified = rectify_plate(image_bgr, region)
+        inverse = np.linalg.inv(rectified.transform)
+    except Exception:
+        LOG.debug("按字行收回空框失败", exc_info=True)
+        return None
+    crop_h, crop_w = rectified.image.shape[:2]
+    plate_crop = plate.get("crop")
+    if plate_crop is None or plate_crop.shape[0] != crop_h or plate_crop.shape[1] != crop_w:
+        return None
+    scale_x, scale_y = crop_w / float(width), crop_h / float(height)
+    corners = np.array([
+        [left * scale_x, top * scale_y],
+        [(width - right) * scale_x, top * scale_y],
+        [(width - right) * scale_x, (height - bottom) * scale_y],
+        [left * scale_x, (height - bottom) * scale_y],
+    ], dtype=np.float32).reshape(-1, 1, 2)
+    mapped = cv2.perspectiveTransform(corners, inverse).reshape(-1, 2)
+    x, y, w, h = cv2.boundingRect(mapped.astype(np.float32))
+    image_h, image_w = image_bgr.shape[:2]
+    x, y = max(0, int(x)), max(0, int(y))
+    w, h = min(image_w - x, int(w)), min(image_h - y, int(h))
+    if w < 20 or h < 8:
+        return None
+    old = plate.get("bbox") or [0, 0, 0, 0]
+    old_w, old_h = int(old[2]), int(old[3])
+    if w * h >= old_w * old_h:
+        return None
+    return [x, y, w, h]
+
+
 def _close_energy_stroke(recognition, recognizer, chars):
     """8 位民用牌的第三位不是 D 或 F，竖画断了一小截。
 
@@ -1302,6 +1363,12 @@ class PlatePipeline:
         plate["status"] = "ok" if accepted else "low_confidence"
         if not accepted:
             plate["warnings"].append("识别结果置信度过低，判定为误检")
+        elif (_civilian_eight(text) and color_name == "green"
+              and hasattr(self.backend, "rectify_plate")):
+            tightened = _tighten_read_box(
+                image_bgr, region, plate, self.backend.rectify_plate.rectify_plate)
+            if tightened is not None:
+                plate["bbox"] = tightened
         plate["timings"]["total_ms"] = elapsed_ms(t0)
         return plate
 
