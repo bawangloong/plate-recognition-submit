@@ -246,6 +246,54 @@ def _best_plate_cut(crop_bgr, recognizer, length: int, prefer_dark: bool):
     return best
 
 
+def _best_stroke_cut(crop_bgr, recognizer, length: int, prefer_dark: bool):
+    """不合格的牌，用黑帽把暗笔画从光照里提出来再切。浅色字用白帽。
+
+    切出的字数必须正好。省字加字母加序号，每个不低于 0.84、均值不低于 0.90 才返回。
+    不过就留下原来的号码。
+    """
+    if crop_bgr is None or getattr(crop_bgr, "size", 0) == 0 or length not in (7, 8):
+        return None
+    from vendor.b_plate.segment_chars import (
+        _cut_chars, _norm_char, _normalize_size, otsu_threshold, to_gray)
+
+    gray = to_gray(_normalize_size(cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB)))
+    operation = cv2.MORPH_BLACKHAT if prefer_dark else cv2.MORPH_TOPHAT
+    best = None
+    best_sim = -1.0
+    for size in (11, 17):
+        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (size, size))
+        hat = cv2.morphologyEx(gray, operation, kernel)
+        levels = {int(np.percentile(hat, quantile)) for quantile in (60, 75)}
+        levels.add(int(otsu_threshold(hat)))
+        for threshold in sorted(levels):
+            threshold = int(np.clip(threshold, 1, 254))
+            ink = hat >= threshold
+            if not (0.03 <= float(ink.mean()) <= 0.45):
+                continue
+            try:
+                boxes, cut = _cut_chars(ink, 0.10)
+            except Exception:
+                LOG.debug("笔画帽切字失败", exc_info=True)
+                continue
+            if len(boxes) != length:
+                continue
+            chars = [_norm_char(cut[y:y + h, x:x + w]) for x, y, w, h in boxes]
+            try:
+                recognition = recognizer.recognize_chars(chars, layout="standard", top_k=3)
+            except Exception:
+                LOG.debug("笔画帽切分后识别失败", exc_info=True)
+                continue
+            if not _cut_passes(recognition, length):
+                continue
+            similarity = _mean_similarity(recognition)
+            if similarity <= best_sim:
+                continue
+            best_sim = similarity
+            best = (recognition, chars)
+    return best
+
+
 def _install_plate_cut(plate, seg, chosen) -> None:
     recognition, chars, boxes, binary = chosen
     plate["recognition"] = recognition
@@ -1516,6 +1564,15 @@ class PlatePipeline:
                     plate.get("crop"), recognizer, target, bool(prefer_dark))
             if chosen is not None:
                 _install_plate_cut(plate, seg, chosen)
+            elif not _cut_passes(plate.get("recognition") or {}, target):
+                # 合格的牌不重切。不过门槛就留原来的号码。检测框不动。
+                stroked = _best_stroke_cut(
+                    plate.get("crop"), recognizer, target, bool(prefer_dark))
+                if stroked is not None:
+                    recognition, chars = stroked
+                    plate["recognition"] = recognition
+                    plate["text"] = recognition.get("text", "") or ""
+                    plate["chars"] = chars
         for item in plate["recognition"].get("characters") or []:
             item.pop("from_zero_alt", None)
             item.pop("zero_alt", None)
