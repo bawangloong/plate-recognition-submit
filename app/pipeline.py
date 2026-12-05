@@ -294,6 +294,89 @@ def _best_stroke_cut(crop_bgr, recognizer, length: int, prefer_dark: bool):
     return best
 
 
+def _shift_quad(quad, left: float, right: float):
+    """沿车牌长边把四角向外推。左缘多推一截，把被切掉的省字纳进来。"""
+    pts = np.asarray(quad, dtype=np.float32).copy()
+    if pts.shape != (4, 2):
+        return None
+    width = ((pts[1] - pts[0]) + (pts[2] - pts[3])) / 2.0
+    pts[0] = pts[0] - width * left
+    pts[3] = pts[3] - width * left
+    pts[1] = pts[1] + width * right
+    pts[2] = pts[2] + width * right
+    return pts
+
+
+def _best_wider_quad(image_bgr, det, backend, recognizer, length: int,
+                     prefer_dark: bool, lift_red: bool, current: dict):
+    """不合格的牌，把检测四边形在原图上向外扩，再矫正、再读。
+
+    已矫正图上左右补边补不回框外的字。这里动的是原图上的四个角。
+    新的一版必须是省字加字母加序号，而且整牌均值高于现在这一版，才换。
+    现在没有分数，说明看不清，留空，不补一串号码。检测框不动。
+    """
+    if length not in (7, 8):
+        return None
+    old_mean = _mean_similarity(current or {})
+    if old_mean <= 0:
+        return None
+    region = det.get("_region")
+    if region is None or getattr(region, "washed", False) or not getattr(region, "quad", None):
+        return None
+    from vendor.b_plate.segment_chars import segment_plate
+    from app.plate_utils import strip_plate_frame
+
+    saved_quad = region.quad
+    had_read = hasattr(region, "read_quad")
+    saved_read = getattr(region, "read_quad", None)
+    best = None
+    best_mean = old_mean
+    try:
+        for left, right in ((0.16, 0.08), (0.28, 0.12)):
+            shifted = _shift_quad(saved_quad, left, right)
+            if shifted is None:
+                continue
+            region.quad = shifted.tolist()
+            if had_read:
+                region.read_quad = None
+            try:
+                warped = backend.rectify(image_bgr, det)
+            except Exception:
+                LOG.debug("外扩四边形后矫正失败", exc_info=True)
+                continue
+            if not isinstance(warped, np.ndarray) or warped.size == 0 or min(warped.shape[:2]) < 12:
+                continue
+            crop = strip_plate_frame(warped)
+            try:
+                seg = segment_plate(
+                    crop, assume_bgr=True, prefer_dark_text=prefer_dark,
+                    debug=False, min_char_width_ratio=0.10, lift_red=lift_red)
+            except Exception:
+                LOG.debug("外扩四边形后切字失败", exc_info=True)
+                continue
+            if seg.get("count") != length:
+                continue
+            try:
+                recognition = recognizer.recognize_chars(
+                    seg["chars"], layout="standard", top_k=3)
+            except Exception:
+                LOG.debug("外扩四边形后识别失败", exc_info=True)
+                continue
+            text = recognition.get("text") or ""
+            if not _ordinary_serial(text, length):
+                continue
+            mean = _mean_similarity(recognition)
+            if mean <= best_mean:
+                continue
+            best_mean = mean
+            best = (recognition, seg["chars"])
+    finally:
+        region.quad = saved_quad
+        if had_read:
+            region.read_quad = saved_read
+    return best
+
+
 def _install_plate_cut(plate, seg, chosen) -> None:
     recognition, chars, boxes, binary = chosen
     plate["recognition"] = recognition
@@ -1573,6 +1656,17 @@ class PlatePipeline:
                     plate["recognition"] = recognition
                     plate["text"] = recognition.get("text", "") or ""
                     plate["chars"] = chars
+                if not _cut_passes(plate.get("recognition") or {}, target):
+                    # 合格的牌不扩。比现在更清楚的省字加字母加序号才换。看不清不编号码。
+                    wider = _best_wider_quad(
+                        image_bgr, det, self.backend, recognizer, target,
+                        bool(prefer_dark), bool(lift_red),
+                        plate.get("recognition") or {})
+                    if wider is not None:
+                        recognition, chars = wider
+                        plate["recognition"] = recognition
+                        plate["text"] = recognition.get("text", "") or ""
+                        plate["chars"] = chars
         for item in plate["recognition"].get("characters") or []:
             item.pop("from_zero_alt", None)
             item.pop("zero_alt", None)
