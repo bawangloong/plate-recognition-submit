@@ -110,6 +110,156 @@ def _separate_glued(crop_bgr, recognizer, prefer_dark: bool):
     return recognition, chars, boxes
 
 
+def _ordinary_serial(text: str, length: int) -> bool:
+    """省字、发牌字母，后面全是序号。不为使、领、警、学、港、澳放宽。"""
+    if len(text) != length or length not in (7, 8):
+        return False
+    from vendor.c_char.labels import DIGITS, LETTERS, PROVINCES
+    serial = DIGITS + LETTERS
+    return text[0] in PROVINCES and text[1] in LETTERS and all(ch in serial for ch in text[2:])
+
+
+def _cut_passes(recognition: dict, length: int) -> bool:
+    """字数要对，每个字不低于 0.84，整牌均值不低于 0.90。"""
+    characters = list((recognition or {}).get("characters") or [])
+    text = (recognition or {}).get("text") or ""
+    if len(characters) != length or not _ordinary_serial(text, length):
+        return False
+    scores = [item.get("similarity") for item in characters]
+    if any(score is None or score < 0.84 for score in scores):
+        return False
+    return sum(scores) / len(scores) >= 0.90
+
+
+def _windows_by_char_width(gray, count: int):
+    """按灰度图上测到的字宽滑一窗。窗的个数必须正好是这张牌的字数。"""
+    height, width = gray.shape[:2]
+    if count not in (7, 8) or width < 80 or height < 24:
+        return None
+    column = gray.astype(np.float32).std(axis=0)
+    column = cv2.GaussianBlur(column.reshape(1, -1), (0, 0), 1.5).ravel()
+    centered = column - float(column.mean())
+    corr = np.correlate(centered, centered, mode="full")[width - 1:]
+    lo = max(8, width // 16)
+    hi = min(width // 5, len(corr) - 1)
+    if hi <= lo:
+        return None
+    pitch = lo + int(np.argmax(corr[lo:hi + 1]))
+    char_w = max(8, int(round(pitch * 0.70)))
+    if char_w >= width:
+        return None
+    kernel = np.ones(char_w, dtype=np.float32) / float(char_w)
+    smooth = np.convolve(column, kernel, mode="same")
+    radius = max(2, pitch // 3)
+    peaks = []
+    for x in range(char_w // 2, width - char_w // 2):
+        left = smooth[max(0, x - radius):x]
+        right = smooth[x + 1:x + 1 + radius]
+        if left.size == 0 or right.size == 0:
+            continue
+        if smooth[x] >= float(left.max()) and smooth[x] >= float(right.max()) and smooth[x] > 0:
+            peaks.append(x)
+    kept = []
+    min_gap = int(pitch * 0.55)
+    for x in peaks:
+        if kept and x - kept[-1] < min_gap:
+            if smooth[x] > smooth[kept[-1]]:
+                kept[-1] = x
+            continue
+        kept.append(x)
+    if len(kept) != count or kept[-1] - kept[0] < pitch * (count - 3):
+        return None
+    row = gray.astype(np.float32).std(axis=1)
+    level = float(row.max()) * 0.35 if row.size else 0.0
+    rows = np.flatnonzero(row >= level) if level > 0 else np.array([], dtype=int)
+    if len(rows) < 10:
+        y0, y1 = 0, height
+    else:
+        y0, y1 = int(rows[0]), int(rows[-1]) + 1
+    if y1 - y0 < 12:
+        return None
+    half = char_w // 2
+    chars = []
+    boxes = []
+    for center in kept:
+        x0 = max(0, int(center) - half)
+        x1 = min(width, x0 + char_w)
+        x0 = max(0, x1 - char_w)
+        chars.append(gray[y0:y1, x0:x1])
+        boxes.append((x0, y0, x1 - x0, y1 - y0))
+    return chars, boxes
+
+
+def _best_plate_cut(crop_bgr, recognizer, length: int, prefer_dark: bool):
+    """同一张牌切几版：几档阈值各一张二值图，再按字宽滑一窗。
+
+    绿牌要 8 个字，蓝牌和黄牌要 7 个字。都要是省字加字母加序号，
+    每个字不低于 0.84，均值不低于 0.90。几版都过就留平均分最高的。
+    一版都不过就返回空，调用方留下原来的号码。
+    """
+    if crop_bgr is None or getattr(crop_bgr, "size", 0) == 0 or length not in (7, 8):
+        return None
+    from vendor.b_plate.segment_chars import (
+        _cut_chars, _norm_char, _normalize_size, otsu_threshold, to_gray)
+
+    gray = to_gray(_normalize_size(cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB)))
+    best = None
+    best_sim = -1.0
+
+    def offer(chars, boxes, binary):
+        nonlocal best, best_sim
+        if len(chars) != length or len(boxes) != length:
+            return
+        try:
+            recognition = recognizer.recognize_chars(chars, layout="standard", top_k=3)
+        except Exception:
+            LOG.debug("多版切分后识别失败", exc_info=True)
+            return
+        if not _cut_passes(recognition, length):
+            return
+        similarity = _mean_similarity(recognition)
+        if similarity <= best_sim:
+            return
+        best_sim = similarity
+        best = (recognition, chars, boxes, binary)
+
+    seen = {int(np.percentile(gray, quantile)) for quantile in (25, 35, 45, 55)}
+    seen.add(int(otsu_threshold(gray)))
+    for threshold in sorted(seen):
+        threshold = int(np.clip(threshold, 1, 254))
+        ink = gray <= threshold if prefer_dark else gray >= threshold
+        if not (0.03 <= float(ink.mean()) <= 0.45):
+            continue
+        try:
+            boxes, cut = _cut_chars(ink, 0.10)
+        except Exception:
+            LOG.debug("多档阈值切字失败", exc_info=True)
+            continue
+        if len(boxes) != length:
+            continue
+        chars = [_norm_char(cut[y:y + h, x:x + w]) for x, y, w, h in boxes]
+        offer(chars, boxes, cut)
+    slid = _windows_by_char_width(gray, length)
+    if slid is not None:
+        chars, boxes = slid
+        offer(chars, boxes, np.zeros(gray.shape, dtype=bool))
+    return best
+
+
+def _install_plate_cut(plate, seg, chosen) -> None:
+    recognition, chars, boxes, binary = chosen
+    plate["recognition"] = recognition
+    plate["text"] = recognition.get("text", "") or ""
+    plate["chars"] = chars
+    plate["segmentation"]["boxes"] = [list(map(int, box)) for box in boxes]
+    plate["segmentation"]["count"] = len(boxes)
+    plate["segmentation"]["status"] = "ok"
+    plate["segmentation"]["message"] = ""
+    seg["count"] = len(boxes)
+    if binary is not None:
+        plate.setdefault("views", {})["binary"] = np.asarray(binary).astype(np.uint8) * 255
+
+
 def _drop_border_digit(recognition: dict, recognizer) -> dict | None:
     """9 个字，开头是牌框切出来的一笔，后面紧跟省份和字母。
 
@@ -988,12 +1138,23 @@ class PlatePipeline:
             if bw is not None:
                 plate["views"]["binary"] = (np.asarray(bw).astype(np.uint8) * 255)
         if seg["count"] == 0:
-            plate["warnings"].append("未切出字符，可能车牌模糊、反光或边框未去除")
-            plate["recognition"] = {"text": "", "status": "no_characters", "characters": []}
-            plate["status"] = "segment_empty"
-            plate["timings"]["total_ms"] = elapsed_ms(t0)
-            plate["_accepted"] = False
-            return plate
+            length = {"green": 8, "blue": 7, "yellow": 7}.get(color.get("color"))
+            chosen = None
+            if (length is not None and prefer_dark is not None
+                    and not (self.small_recognizer is not None and _plate_is_small(det.get("bbox")))):
+                chosen = _best_plate_cut(plate.get("crop"), self.recognizer, length, bool(prefer_dark))
+            if chosen is None:
+                plate["warnings"].append("未切出字符，可能车牌模糊、反光或边框未去除")
+                plate["recognition"] = {"text": "", "status": "no_characters", "characters": []}
+                plate["status"] = "segment_empty"
+                plate["timings"]["total_ms"] = elapsed_ms(t0)
+                plate["_accepted"] = False
+                return plate
+            _install_plate_cut(plate, seg, chosen)
+            seg["chars"] = plate["chars"]
+            seg["boxes"] = [tuple(box) for box in plate["segmentation"]["boxes"]]
+            seg["status"] = "ok"
+            plate["_locked_cut"] = chosen
         if seg["status"] == "count_abnormal":
             plate["warnings"].append(f"字符数异常（{seg['count']} 个），识别结果仅供参考")
 
@@ -1346,6 +1507,15 @@ class PlatePipeline:
         if closed is not None:
             plate["recognition"] = closed
             plate["text"] = closed.get("text", "") or ""
+        # 绿牌 8 位、蓝牌和黄牌 7 位才允许换号码。不过 0.84 / 0.90 就留下原来的号码。
+        target = {"green": 8, "blue": 7, "yellow": 7}.get(color_name)
+        if target is not None and prefer_dark is not None and plate.get("char_library") == "main":
+            chosen = plate.pop("_locked_cut", None)
+            if chosen is None:
+                chosen = _best_plate_cut(
+                    plate.get("crop"), recognizer, target, bool(prefer_dark))
+            if chosen is not None:
+                _install_plate_cut(plate, seg, chosen)
         for item in plate["recognition"].get("characters") or []:
             item.pop("from_zero_alt", None)
             item.pop("zero_alt", None)
